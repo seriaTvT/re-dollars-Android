@@ -275,14 +275,18 @@ fun MessageRow(
                         color = if (sticker != null) Color.Transparent else bubble,
                         contentColor = if (isOwn) cs.onPrimaryContainer else cs.onSurface,
                         shape = bubbleShape(isOwn, firstInGroup, lastInGroup),
-                        modifier = Modifier.combinedClickable(
-                            onClick = { sticker?.let { openViewer(it) } },
-                            enabled = !m.isDeleted,
-                            onLongClick = openMenu,
-                        ),
                     ) {
-                        Column(Modifier.padding(horizontal = if (sticker == null) 12.dp else 4.dp,
-                            vertical = if (sticker != null) 3.dp else 7.dp)) {
+                        // Keep the press indication inside Surface's grouped bubble outline.
+                        Column(
+                            Modifier.combinedClickable(
+                                onClick = { sticker?.let { openViewer(it) } },
+                                enabled = !m.isDeleted,
+                                onLongClick = openMenu,
+                            ).padding(
+                                horizontal = if (sticker == null) 12.dp else 4.dp,
+                                vertical = if (sticker != null) 3.dp else 7.dp,
+                            ),
+                        ) {
                             if (firstInGroup && !isOwn) {
                                 Row(verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(bottom = 2.dp)) {
