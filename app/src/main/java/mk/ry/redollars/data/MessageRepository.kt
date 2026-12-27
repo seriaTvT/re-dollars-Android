@@ -1,5 +1,12 @@
 package mk.ry.redollars.data
 
+import mk.ry.redollars.net.AuthCheck
+import android.net.ConnectivityManager
+import android.net.Network
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -25,6 +32,7 @@ import mk.ry.redollars.di.ApplicationScope
 import kotlinx.coroutines.Job
 import mk.ry.redollars.net.DollarsWs
 import mk.ry.redollars.net.MessageDto
+import mk.ry.redollars.net.visibleTo
 import mk.ry.redollars.net.NotificationItem
 import mk.ry.redollars.net.ReactionDto
 import mk.ry.redollars.net.AppJson
@@ -53,6 +61,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class MessageRepository @Inject constructor(
+    @ApplicationContext context: android.content.Context,
+    val alerts: mk.ry.redollars.push.MentionAlerts,
     private val dao: MessageDao,
     http: OkHttpClient,
     private val prefs: SharedPreferences,
@@ -60,6 +70,15 @@ class MessageRepository @Inject constructor(
 ) {
     private val rest = RestApi(http)
     private val ws = DollarsWs(http, scope, ::onWsEvent)
+    val openListen = MutableStateFlow(false)
+    val realtime = MutableStateFlow(false)
+    @Volatile private var foreground = true
+    val listen = mk.ry.redollars.listen.ListenRoom(http, scope, { joined ->
+        ws.listen(joined)
+        ws.setActive(foreground, joined || realtime.value)
+    }, { authToken }).apply {
+        volume.value = prefs.getFloat("listen_volume", .8f).coerceIn(0f, 1f)
+    }
     private val uploads = UploadApi(http)
 
     /** How many of the newest cached rows the UI shows; grows as the user pages up. */
@@ -178,24 +197,30 @@ class MessageRepository @Inject constructor(
             ?.let { runCatching { AppJson.decodeFromString(nameCacheSerializer, it) }.getOrNull() }
             ?: emptyMap()
 
+    // A hidden author may own the entire first page. Page by raw Room IDs,
+    // independent of which rows survive the block list.
+    data class MessageWindow(val oldestId: Long? = null, val visible: List<MessageDto> = emptyList())
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    val messages: Flow<List<MessageDto>> = kotlinx.coroutines.flow.combine(
+    val messages: Flow<MessageWindow> = kotlinx.coroutines.flow.combine(
         displayLimit.flatMapLatest { limit -> dao.observeRecent(limit) },
         _blockedUsers,
     ) { rows, blocked ->
-        rows.mapNotNull { row ->
-            val dto = row.toDto()
-            val quoted = dto.replyDetails
-            when {
-                dto.uid in blocked -> null // hidden entirely
-                quoted != null && quoted.uid in blocked ->
-                    dto.copy(replyDetails = quoted.copy(content = "[已屏蔽]", firstImage = null))
-                else -> dto
-            }
-        }
+        val visible = rows.mapNotNull { it.toDto().visibleTo(blocked) }
+        MessageWindow(rows.firstOrNull()?.id, visible)
         // The per-row JSON decode in toDto() runs in the collector's context (the
         // ViewModel's Main); keep the whole mapping off the UI thread.
     }.flowOn(kotlinx.coroutines.Dispatchers.Default)
+
+    val retrySeconds = ws.retrySeconds
+    fun retryConnection() {
+        if (connected.value) requestSync() else ws.retryNow()
+    }
+    private val network = context.getSystemService(ConnectivityManager::class.java)
+    private val _offline = MutableStateFlow(network.activeNetwork == null)
+    val offline = _offline.asStateFlow()
+    private val _syncFailed = MutableStateFlow(false)
+    val syncFailed = _syncFailed.asStateFlow()
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -215,17 +240,26 @@ class MessageRepository @Inject constructor(
     val notifications: StateFlow<List<NotificationItem>> = _notifications.asStateFlow()
 
     private val typingClearJobs = HashMap<Long, Job>()
-    private var ownUid = 0L
+    @Volatile private var ownUid = 0L
 
     /** (Re)identify the WebSocket as [uid]. Catch-up runs on the Status(true) transition.
      *  Passing [name] enables presence sharing so our typing is attributed to us. */
     fun connect(uid: Long, name: String? = null, avatar: String? = null) {
+        if (ownUid != uid) _notifications.value = emptyList()
+        if (uid == 0L) authToken = null
         ownUid = uid
         ws.connect(uid, name, avatar)
     }
 
     /** Broadcast our composer typing state. */
     fun sendTyping(typing: Boolean) = ws.sendTyping(typing)
+
+    suspend fun draftReply(id: Long, snapshot: String?): MessageDto? {
+        val row = dao.getById(id)?.toDto() ?: snapshot?.let {
+            runCatching { AppJson.decodeFromString<MessageDto>(it) }.getOrNull()
+        }
+        return row?.takeIf { it.id == id && !it.isDeleted }?.visibleTo(blockedUsers.value)
+    }
 
     /** Resolve a uid's cached profile (true nickname + avatar) from the backend. */
     suspend fun fetchUserProfile(uid: Long): UserProfileDto? =
@@ -236,6 +270,10 @@ class MessageRepository @Inject constructor(
         runCatching { rest.searchUsers(query) }.getOrDefault(emptyList())
 
     /** Full-text message search (newest first). */
+    // Context pages can be arbitrarily far from the contiguous Room tail.
+    suspend fun context(id: Long) = rest.context(id)
+    suspend fun firstOn(date: java.time.LocalDate) = rest.firstOn(date)
+
     suspend fun searchMessages(query: String, offset: Int): List<MessageDto> =
         runCatching { rest.searchMessages(query, offset) }.getOrDefault(emptyList())
 
@@ -318,42 +356,70 @@ class MessageRepository @Inject constructor(
         syncPresence(want)
     }
 
+    fun setRealtime(enabled: Boolean) {
+        realtime.value = enabled
+        ws.setActive(foreground, enabled || listen.joined)
+    }
+
+    suspend fun checkBackgroundMentions() {
+        val owner = alerts.account
+        if (owner <= 0 || !alerts.enabled()) return
+        val token = savedToken() ?: return
+        when (checkToken(token, owner)) {
+            AuthCheck.VERIFIED -> Unit
+            AuthCheck.UNAVAILABLE -> return
+            else -> {
+                if (alerts.account == owner && token == savedToken()) disableAlerts()
+                return
+            }
+        }
+        val items = runCatching { rest.fetchNotifications(owner) }.getOrNull() ?: return
+        items.filterNot { it.uid in _blockedUsers.value }.take(5).asReversed().forEach {
+            alerts.deliver(owner, it)
+        }
+    }
+
     suspend fun refreshNotifications() {
         if (ownUid <= 0) return
-        val list = runCatching { rest.fetchNotifications(ownUid) }.getOrDefault(emptyList())
+        val uid = ownUid
+        val list = runCatching { rest.fetchNotifications(uid) }.getOrNull() ?: return
+        if (uid != ownUid) return
         _notifications.value = list.filterNot { it.uid in _blockedUsers.value }
+        _notifications.value.take(5).asReversed().forEach { alerts.deliver(uid, it) }
     }
 
     suspend fun markNotificationRead(id: Long) {
         if (ownUid <= 0) return
+        _notifications.value.find { it.id == id }?.let { alerts.clearDisplayed(it.messageId) }
         _notifications.value = _notifications.value.filterNot { it.id == id }
         runCatching { rest.markNotificationRead(id, ownUid) }
     }
 
     suspend fun markAllNotificationsRead() {
         if (ownUid <= 0) return
+        alerts.clearDisplayed()
         _notifications.value = emptyList()
         runCatching { rest.markAllNotificationsRead(ownUid) }
     }
 
     // ---- Backend auth token (long-lived Bearer; unlocks edit/delete) ----
 
-    private var authToken: String? = prefs.getString(PREF_AUTH_TOKEN, null)
+    // A saved token is a candidate only. Uploads and FCM require a verified session.
+    @Volatile private var authToken: String? = null
+
+    fun savedToken(): String? = prefs.getString(PREF_AUTH_TOKEN, null)
 
     fun setAuthToken(token: String?) {
         authToken = token
         prefs.edit().putString(PREF_AUTH_TOKEN, token).apply()
     }
 
-    /** True when the stored token is valid on the backend AND belongs to [expectUid].
-     *  An invalid/mismatched token is dropped so we re-run OAuth next login. */
-    suspend fun validateAuthToken(expectUid: Long): Boolean {
-        val token = authToken ?: return false
-        val user = runCatching { rest.authMe(token) }.getOrNull()
-        if (user != null && user.id == expectUid) return true
-        // Distinguish "backend said no" from network failure: only drop on a real no.
-        if (user != null) setAuthToken(null)
-        return false
+    suspend fun checkToken(token: String, uid: Long): AuthCheck = try {
+        rest.authMe(token, uid)
+    } catch (_: java.io.IOException) {
+        AuthCheck.UNAVAILABLE
+    } catch (_: IllegalArgumentException) {
+        AuthCheck.INVALID
     }
 
     // ---- FCM push ----
@@ -363,10 +429,28 @@ class MessageRepository @Inject constructor(
 
     /** Bind our FCM registration token to this account on the backend. No-op until
      *  the OAuth token exists; called again on every auth-ready and token rotation. */
+    private val pushLock = Mutex()
+    fun disableAlerts() {
+        alerts.clear()
+        scope.launch {
+            pushLock.lock()
+            try {
+                val old = prefs.getString("registered_push", null) ?: return@launch
+                if (alerts.account == 0L && runCatching { rest.unregisterPush(old) }.getOrDefault(false))
+                    prefs.edit().remove("registered_push").apply()
+            } finally { pushLock.unlock() }
+        }
+    }
+
     suspend fun registerPushToken(fcmToken: String) {
-        val token = authToken ?: return
-        val ok = runCatching { rest.registerPush(fcmToken, token) }.getOrDefault(false)
-        log(if (ok) "Push token registered" else "Push token registration failed")
+        pushLock.lock()
+        try {
+            if (alerts.account <= 0) return
+            val token = authToken ?: savedToken() ?: return
+            val ok = runCatching { rest.registerPush(fcmToken, token) }.getOrDefault(false)
+            if (ok) prefs.edit().putString("registered_push", fcmToken).apply()
+            log(if (ok) "Push token registered" else "Push token registration failed")
+        } finally { pushLock.unlock() }
     }
 
     /** Edit own message; Room is patched immediately, the WS echo re-enriches it. */
@@ -394,90 +478,47 @@ class MessageRepository @Inject constructor(
     /** Foreground/background from the UI lifecycle: pause the socket heartbeat and, on
      *  return, resume/reconnect and catch up on anything missed while away. */
     fun setForeground(active: Boolean) {
-        ws.setActive(active)
-        if (active) scope.launch { syncNewer() }
-    }
-
-    private val syncMutex = Mutex()
-
-    /**
-     * Catch up on everything newer than the highest cached id. The backend caps each
-     * /messages page at 100 rows and serves since_db_id in *ascending* id order, so
-     * after a long absence one call only yields the oldest slice of the backlog.
-     * Strategy: fetch the live tail first, then either upsert it directly (it overlaps
-     * the cache), backfill the gap page by page, or — when the backlog is deeper than
-     * [MAX_CATCHUP_PAGES] pages — swap the cache for the tail. The cached timeline must
-     * never keep a hole, because [loadOlder] pages the cache as if it were contiguous.
-     */
-    suspend fun syncNewer() {
-        if (!syncMutex.tryLock()) return // an in-flight sync already covers us
-        try {
-            val since = dao.maxId() ?: 0L
-            val tail = runCatching { rest.fetchRecent(CATCHUP_PAGE) }.getOrDefault(emptyList())
-            if (tail.isEmpty()) {
-                log("Sync: tail fetch failed (since_db_id=$since)")
-                return
-            }
-            val tailMin = tail.minOf { it.id }
-            val tailRows = tail.map { it.toEntity() }
-
-            // Empty cache, or the tail reaches back to what we already have: no gap.
-            if (since <= 0L || tailMin <= since + 1) {
-                dao.upsertAll(tailRows)
-                log("Synced ${tail.count { it.id > since }} messages (since_db_id=$since)")
-                return
-            }
-
-            // Deeper than we're willing to backfill: reset to the live tail. Older
-            // history re-fetches from the server on demand.
-            if (tailMin - since > MAX_CATCHUP_PAGES.toLong() * CATCHUP_PAGE) {
-                dao.replaceAll(tailRows)
-                displayLimit.value = INITIAL_WINDOW
-                log("Too far behind (gap≈${tailMin - since}); reset cache to latest ${tail.size}")
-                return
-            }
-
-            // Shallow gap: bridge it forward, then attach the tail.
-            var cursor = since
-            var pages = 0
-            while (cursor < tailMin - 1 && pages < MAX_CATCHUP_PAGES) {
-                val page = runCatching { rest.fetchNewer(cursor, CATCHUP_PAGE) }
-                    .getOrDefault(emptyList())
-                if (page.isEmpty()) break // network error mid-bridge
-                dao.upsertAll(page.map { it.toEntity() })
-                cursor = page.maxOf { it.id }
-                pages++
-            }
-            if (cursor >= tailMin - 1) {
-                dao.upsertAll(tailRows)
-                log("Synced gap of ${cursor - since} + tail (since_db_id=$since)")
-            } else {
-                // Couldn't close the gap; swapping to the tail beats keeping a hole.
-                dao.replaceAll(tailRows)
-                displayLimit.value = INITIAL_WINDOW
-                log("Bridge failed at id=$cursor; reset cache to latest ${tail.size}")
-            }
-        } finally {
-            syncMutex.unlock()
+        foreground = active
+        ws.setActive(active, listen.joined || realtime.value)
+        if (active) {
+            listen.refresh()
+            requestSync()
         }
     }
 
+    // Coalesce overlapping requests, but keep one follow-up for reconnects mid-fetch.
+    private val syncRequests = Channel<Unit>(Channel.CONFLATED)
+    private fun requestSync() { syncRequests.trySend(Unit) }
+
+    private suspend fun syncNewer() {
+        val latest = dao.maxId() ?: 0L
+        // A WS frame or send confirmation may already have moved maxId past a gap.
+        val anchor = prefs.getLong("synced_tail", latest).coerceAtMost(latest)
+        val tail = rest.fetchRecent(CATCHUP_PAGE)
+        val batch = catchUp(anchor, tail, MAX_CATCHUP_PAGES) { rest.fetchNewer(it, CATCHUP_PAGE) }
+        val rows = batch.rows.map { it.toEntity() }
+        if (batch.reset) {
+            dao.replaceAll(rows)
+            displayLimit.value = INITIAL_WINDOW
+        } else dao.upsertAll(rows)
+        prefs.edit().putLong("synced_tail", rows.maxOf { it.id }).apply()
+        log("Synced ${rows.size} rows (reset=${batch.reset})")
+    }
+
     /**
-     * Make one more page of history (older than [beforeId], the oldest displayed id)
+     * Make one more page of history (older than [beforeId], the oldest loaded id)
      * visible. Cache-first: only hits REST when the cache runs out. Returns the number
      * of additional rows now available, or -1 when history is exhausted.
      */
     suspend fun loadOlder(beforeId: Long): Int {
         val cached = dao.countOlderThan(beforeId)
-        if (cached >= PAGE_SIZE) {
-            displayLimit.value += PAGE_SIZE
-            return PAGE_SIZE
+        // Consume even a partial cached page before requesting older IDs.
+        if (cached == 0) {
+            val fetched = rest.fetchHistory(beforeId, PAGE_SIZE).filter { it.id < beforeId }
+            if (fetched.isEmpty()) return -1
+            dao.upsertAll(fetched.map { it.toEntity() })
         }
-        val fetched = runCatching { rest.fetchHistory(beforeId, PAGE_SIZE) }.getOrDefault(emptyList())
-        if (fetched.isNotEmpty()) dao.upsertAll(fetched.map { it.toEntity() })
-        log("History: +${fetched.size} fetched before id=$beforeId (cached older=$cached)")
-        val available = cached + fetched.size
-        if (available == 0) return -1
+        val available = (if (cached > 0) cached else dao.countOlderThan(beforeId)).coerceAtMost(PAGE_SIZE)
         displayLimit.value += available
         return available
     }
@@ -501,10 +542,10 @@ class MessageRepository @Inject constructor(
         return true
     }
 
-    suspend fun confirm(uid: Long, content: String): MessageDto? {
-        val res = runCatching { rest.confirm(uid, content) }.getOrNull()
-        val msg = if (res?.found == true) res.message else null
-        if (msg != null) dao.upsertAll(listOf(msg.toEntity()))
+    internal suspend fun confirm(delivery: Delivery): MessageDto? {
+        val res = runCatching { rest.confirm(delivery.uid, delivery.body) }.getOrNull()
+        val msg = if (res?.found == true) res.message?.takeIf(delivery::matches) else null
+        if (msg != null) dao.insertConfirmation(msg.toEntity())
         return msg
     }
 
@@ -512,13 +553,15 @@ class MessageRepository @Inject constructor(
 
     private fun onWsEvent(event: WsEvent) {
         when (event) {
+            is WsEvent.Listen -> listen.receive(event.frame)
             is WsEvent.Status -> {
                 _connected.value = event.connected
                 // Every (re)connect catches up via since_db_id; WS delivery is best-effort.
                 if (event.connected) {
+                    listen.onConnect()
                     resubscribePresence()
+                    requestSync()
                     scope.launch {
-                        syncNewer()
                         refreshNotifications()
                         syncFavorites()
                     }
@@ -544,7 +587,9 @@ class MessageRepository @Inject constructor(
                 }
             }
             is WsEvent.Notification -> {
-                if (event.item.uid in _blockedUsers.value) return
+                val owner = ownUid
+                if (owner <= 0 || event.item.uid in _blockedUsers.value) return
+                scope.launch { alerts.deliver(owner, event.item) }
                 _notifications.value =
                     listOf(event.item) + _notifications.value.filterNot { it.id == event.item.id }
             }
@@ -596,12 +641,48 @@ class MessageRepository @Inject constructor(
     }
 
     init {
+        ws.networkChanged(!_offline.value)
+        network.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            private var current: Network? = network.activeNetwork
+            override fun onAvailable(network: Network) {
+                val changed = current != network
+                current = network
+                _offline.value = false
+                ws.networkChanged(true, changed)
+                if (foreground) requestSync()
+            }
+
+            override fun onLost(network: Network) {
+                if (network != current) return
+                current = null
+                _offline.value = true
+                ws.networkChanged(false)
+            }
+        })
+        scope.launch {
+            for (request in syncRequests) {
+                var backoff = 2_000L
+                while (!_offline.value && (foreground || realtime.value || listen.joined)) {
+                    try {
+                        syncNewer()
+                        _syncFailed.value = false
+                        break
+                    } catch (e: Exception) {
+                        ensureActive()
+                        log("Sync failed: ${e.javaClass.simpleName}")
+                        _syncFailed.value = true
+                        withTimeoutOrNull(backoff) { syncRequests.receive() }
+                        backoff = (backoff * 2).coerceAtMost(30_000L)
+                    }
+                }
+            }
+        }
         // Presence subscriptions follow the authors of the newest cached messages
         // (collectUidsForPresence: last 150; PRESENCE_SYNC_DELAY debounce).
         @OptIn(FlowPreview::class)
         scope.launch {
             messages
-                .map { list -> list.takeLast(150).map { it.uid }.toSet() }
+                .map { window -> window.visible.takeLast(150).map { it.uid }.toSet() }
                 .distinctUntilChanged()
                 .debounce(120)
                 .collect { want -> syncPresence(want) }

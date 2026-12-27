@@ -2,8 +2,14 @@ package mk.ry.redollars.ui.render
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -25,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -49,12 +57,13 @@ import androidx.compose.ui.unit.em
 import coil3.compose.AsyncImage
 import mk.ry.redollars.bmo.BmoImage
 import mk.ry.redollars.net.ReplyDetails
+import mk.ry.redollars.net.LinkPreview
 
 // ---------------------------------------------------------------------------
 // Block-level parsing
 // ---------------------------------------------------------------------------
 
-private sealed interface Block
+internal sealed interface Block
 private data class TextBlock(val text: String) : Block
 private data class ImageBlock(val urls: List<String>) : Block
 private data class QuoteBlock(val inner: String) : Block
@@ -72,6 +81,11 @@ private val BLOCK_REGEX = Regex(
         "|\\[file=([^\\]]*)\\]([\\s\\S]+?)\\[/file\\]",        // 7 name, 8 url
     RegexOption.IGNORE_CASE,
 )
+
+internal class MessageLayout(message: String, revealed: Set<Int>) {
+    val blocks = parseBlocks(message.renderMasks(revealed) { "[mask]$it[/mask]" })
+    val photos = blocks.filterIsInstance<ImageBlock>().flatMap { it.urls }
+}
 
 private fun parseBlocks(message: String): List<Block> {
     val out = ArrayList<Block>()
@@ -125,10 +139,13 @@ private fun simplifyQuoteInner(s: String): String = s
 
 private enum class St { BOLD, ITALIC, UNDERLINE, STRIKE, MASK, LINK }
 
-/** Only web URLs become tappable: any other scheme (intent:, tel:, app deep links)
- *  could jump out of the app behind a disguised label, so it stays plain text. */
-private fun isHttpUrl(s: String) =
-    s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)
+private class MessageActions(
+    val previews: Map<String, LinkPreview>,
+    val revealed: Set<Int>,
+    val toggle: (Int) -> Unit,
+    val showProfile: (Long) -> Unit,
+)
+private val LocalActions = compositionLocalOf<MessageActions> { error("Missing message actions") }
 
 private val INLINE_REGEX = Regex(
     "\\[b\\]([\\s\\S]*?)\\[/b\\]" +                              // 1
@@ -136,11 +153,11 @@ private val INLINE_REGEX = Regex(
         "|\\[u\\]([\\s\\S]*?)\\[/u\\]" +                        // 3
         "|\\[s\\]([\\s\\S]*?)\\[/s\\]" +                        // 4
         "|\\[mask\\]([\\s\\S]*?)\\[/mask\\]" +                  // 5
-        "|\\[url=([^\\]]+?)\\]([\\s\\S]*?)\\[/url\\]" +         // 6 href, 7 label
+        "|\\[url(?:=([^\\]]+?))?\\]([\\s\\S]*?)\\[/url\\]" +         // 6 href, 7 label
         "|\\[user=([^\\]]+?)\\]([\\s\\S]*?)\\[/user\\]" +       // 8 uid, 9 name
         "|(\\[(?:emoji|sticker)\\][\\s\\S]+?\\[/(?:emoji|sticker)\\]" +
         "|\\((?:musume_|blake_)\\d+\\)|\\(bgm\\d+\\)|\\(bmo(?:C|_)[a-zA-Z0-9_-]+\\))" + // 10 token
-        "|(https?://[^\\s<>\"'\\[\\]]+)",                        // 11 bare url
+        "|(https?://[^\\s<>\"'\\[\\]，。！？：；、【】（）《》「」“”‘’]+)", // 11 bare url
     RegexOption.IGNORE_CASE,
 )
 
@@ -164,7 +181,7 @@ private fun spanFor(styles: Set<St>, linkColor: Color, maskBg: Color): SpanStyle
 private fun smileyInline(src: String, large: Boolean): InlineTextContent {
     val size = if (large) 2.6.em else 1.5.em
     return InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) {
-        AsyncImage(model = src, contentDescription = null, modifier = Modifier.fillMaxWidth())
+        SmileyImage(model = src, contentDescription = null, modifier = Modifier.fillMaxSize())
     }
 }
 
@@ -173,14 +190,15 @@ private fun smileyInline(src: String, large: Boolean): InlineTextContent {
 private val STICKER_TAG =
     Regex("""\[(?:emoji|sticker)\](.+?)\[/(?:emoji|sticker)\]""", RegexOption.IGNORE_CASE)
 
+private val LocalMessageMenu = compositionLocalOf<(() -> Unit)?> { null }
+
 private fun stickerInline(src: String): InlineTextContent =
     InlineTextContent(Placeholder(6.em, 6.em, PlaceholderVerticalAlign.TextCenter)) {
         val openViewer = LocalImageViewer.current
-        AsyncImage(
+        SmileyImage(
             model = src,
             contentDescription = null,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize().clickable { openViewer(src) },
+            modifier = Modifier.fillMaxSize().combinedClickable(onLongClick = LocalMessageMenu.current) { openViewer(src) },
         )
     }
 
@@ -191,7 +209,7 @@ private fun bmoInline(code: String): InlineTextContent =
         BmoImage(code, Modifier.fillMaxSize())
     }
 
-private fun buildInline(text: String, linkColor: Color, maskBg: Color): InlineResult {
+private fun buildInline(text: String, linkColor: Color, maskBg: Color, actions: MessageActions): InlineResult {
     val inline = LinkedHashMap<String, InlineTextContent>()
     val counter = intArrayOf(0)
 
@@ -211,26 +229,42 @@ private fun buildInline(text: String, linkColor: Color, maskBg: Color): InlineRe
                 g[2] != null -> walk(b, g[2]!!.value, styles + St.ITALIC)
                 g[3] != null -> walk(b, g[3]!!.value, styles + St.UNDERLINE)
                 g[4] != null -> walk(b, g[4]!!.value, styles + St.STRIKE)
-                g[5] != null -> walk(b, g[5]!!.value, styles + St.MASK)
-                g[7] != null -> {
-                    val href = g[6]!!.value.trim()
-                    if (isHttpUrl(href)) {
-                        b.withLink(LinkAnnotation.Url(href)) {
-                            walk(this, g[7]!!.value, styles + St.LINK)
-                        }
-                    } else {
-                        walk(b, g[7]!!.value, styles)
+                g[5] != null -> {
+                    val id = g[5]!!.value.toIntOrNull() ?: continue
+                    b.withLink(LinkAnnotation.Clickable("mask:$id") { actions.toggle(id) }) {
+                        appendStyled(this, if (id in actions.revealed) " 收起 " else " 查看剧透 ", styles + St.MASK + St.LINK)
                     }
                 }
-                g[9] != null -> b.withLink(LinkAnnotation.Url("https://bgm.tv/user/${g[8]!!.value}")) {
-                    appendStyled(this, "@" + g[9]!!.value, styles + St.LINK)
+                g[7] != null -> {
+                    val label = g[7]!!.value
+                    val href = (g[6]?.value ?: label).trim()
+                    if (St.LINK !in styles && isHttpUrl(href)) {
+                        b.withLink(LinkAnnotation.Url(href)) {
+                            walk(this, label.ifBlank { href }, styles + St.LINK)
+                        }
+                    } else {
+                        appendStyled(b, label, styles)
+                    }
+                }
+                g[9] != null -> {
+                    val handle = g[8]!!.value
+                    val uid = handle.toLongOrNull()?.takeIf { it > 0 }
+                    val label = "@" + g[9]!!.value.removePrefix("@")
+                    val link = when {
+                        St.LINK in styles -> null
+                        uid != null -> LinkAnnotation.Clickable("user:$uid") { actions.showProfile(uid) }
+                        handle.matches(Regex("[a-zA-Z0-9_-]+")) -> LinkAnnotation.Url("https://bgm.tv/user/$handle")
+                        else -> null
+                    }
+                    if (link == null) appendStyled(b, label, styles)
+                    else b.withLink(link) { appendStyled(this, label, styles + St.LINK) }
                 }
                 g[10] != null -> {
                     val raw = g[10]!!.value
                     val stickerSrc = STICKER_TAG.find(raw)?.groupValues?.get(1)?.trim()
                     val smileySrc = Smilies.urlFor(raw)
                     when {
-                        stickerSrc != null && stickerSrc.startsWith("http") -> {
+                        stickerSrc != null && isHttpUrl(stickerSrc) -> {
                             val key = "sm${counter[0]++}"
                             inline[key] = stickerInline(stickerSrc)
                             b.appendInlineContent(key, raw)
@@ -250,8 +284,13 @@ private fun buildInline(text: String, linkColor: Color, maskBg: Color): InlineRe
                         else -> appendStyled(b, raw, styles)
                     }
                 }
-                g[11] != null -> b.withLink(LinkAnnotation.Url(g[11]!!.value)) {
-                    appendStyled(this, g[11]!!.value, styles + St.LINK)
+                g[11] != null -> {
+                    val raw = g[11]!!.value
+                    val href = bareLink(raw)
+                    if (St.LINK !in styles && isHttpUrl(href)) {
+                        b.withLink(LinkAnnotation.Url(href)) { appendStyled(this, href, styles + St.LINK) }
+                        appendStyled(b, raw.substring(href.length), styles)
+                    } else appendStyled(b, raw, styles)
                 }
             }
             i = m.range.last + 1
@@ -268,8 +307,30 @@ private fun buildInline(text: String, linkColor: Color, maskBg: Color): InlineRe
 // ---------------------------------------------------------------------------
 
 @Composable
-fun BBCodeMessage(message: String, modifier: Modifier = Modifier) {
-    val blocks = remember(message) { parseBlocks(message) }
+fun BBCodeMessage(
+    message: String,
+    previews: Map<String, LinkPreview>,
+    modifier: Modifier = Modifier,
+    onLongPress: (() -> Unit)? = null,
+    onShowProfile: (Long) -> Unit,
+) {
+    var revealed by remember(message) { mutableStateOf(emptySet<Int>()) }
+    val profile by rememberUpdatedState(onShowProfile)
+    val actions = remember(message, revealed, previews) {
+        MessageActions(previews, revealed, { id ->
+            revealed = if (id in revealed) revealed - id
+                else revealed + id
+        }, { profile(it) })
+    }
+    val body = remember(message, revealed) { MessageLayout(message, revealed) }
+    CompositionLocalProvider(LocalMessageMenu provides onLongPress, LocalActions provides actions) {
+        MessageBlocks(body, modifier)
+    }
+}
+
+@Composable
+private fun MessageBlocks(body: MessageLayout, modifier: Modifier) {
+    val blocks = body.blocks
     // Only pure-text messages collapse (shouldCollapseMessage: no media/quote/code).
     val loneText = blocks.singleOrNull() as? TextBlock
     if (loneText != null) {
@@ -277,10 +338,14 @@ fun BBCodeMessage(message: String, modifier: Modifier = Modifier) {
         return
     }
     Column(modifier) {
+        var photoIndex = 0
         blocks.forEach { block ->
             when (block) {
-                is TextBlock -> InlineText(block.text)
-                is ImageBlock -> ImageStack(block.urls)
+                is TextBlock -> InlineText(block.text.trim('\n', '\r'))
+                is ImageBlock -> {
+                    ImageStack(block.urls, body.photos, photoIndex)
+                    photoIndex += block.urls.size
+                }
                 is QuoteBlock -> QuoteView(block.inner)
                 is CodeBlock -> CodeView(block.content)
                 is LinkBlock -> LinkLine(block.label, block.url)
@@ -295,11 +360,13 @@ fun BBCodeMessage(message: String, modifier: Modifier = Modifier) {
 private fun InlineText(
     text: String,
     maxLines: Int = Int.MAX_VALUE,
+    allowPreview: Boolean = true,
     onOverflow: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    val result = remember(text, cs.primary, cs.surfaceVariant) {
-        buildInline(text, linkColor = cs.primary, maskBg = cs.surfaceVariant)
+    val actions = LocalActions.current
+    val result = remember(text, cs.primary, cs.surfaceVariant, actions) {
+        buildInline(text, linkColor = cs.primary, maskBg = cs.surfaceVariant, actions = actions)
     }
     Text(
         text = result.annotated,
@@ -308,6 +375,10 @@ private fun InlineText(
         maxLines = maxLines,
         onTextLayout = { onOverflow(it.hasVisualOverflow) },
     )
+    if (allowPreview && actions.previews.isNotEmpty()) {
+        val card = remember(result, actions.previews) { previewFor(result.annotated, actions.previews) }
+        if (card != null) LinkCard(card, LocalMessageMenu.current)
+    }
 }
 
 /** Text-only messages collapse past ~15 lines (COLLAPSE_MAX_HEIGHT ≈ 300px on the
@@ -338,20 +409,36 @@ private fun CollapsibleInlineText(text: String) {
 }
 
 @Composable
-private fun ImageStack(urls: List<String>) {
+private fun ImageStack(urls: List<String>, photos: List<String>, start: Int) {
     val openViewer = LocalImageViewer.current
-    Column(Modifier.padding(vertical = 4.dp)) {
-        urls.forEach { url ->
-            AsyncImage(
-                model = url,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .padding(bottom = 4.dp)
-                    .sizeIn(maxWidth = 240.dp, maxHeight = 280.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { openViewer(url) },
-            )
+    val onLongPress = LocalMessageMenu.current
+    if (urls.size == 1) {
+        AsyncImage(
+            model = urls.first(),
+            contentDescription = "查看图片",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.padding(vertical = 4.dp)
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp, maxWidth = 300.dp, maxHeight = 320.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(onLongClick = onLongPress) { openViewer(photos, start) },
+        )
+        return
+    }
+    val rows = remember(urls.size) { photoRows(urls.size) }
+    Column(Modifier.widthIn(max = 320.dp).padding(vertical = 4.dp).clip(RoundedCornerShape(13.dp)),
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        rows.forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                row.forEach { index ->
+                    AsyncImage(
+                        model = urls[index], contentDescription = "查看第 ${index + 1} 张图片",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.weight(1f).aspectRatio(if (row.count() == 2) 1.16f else 1f)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .combinedClickable(onLongClick = onLongPress) { openViewer(photos, start + index) },
+                    )
+                }
+            }
         }
     }
 }
@@ -369,7 +456,7 @@ private fun QuoteView(inner: String) {
     ) {
         Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
         Column(Modifier.padding(8.dp)) {
-            InlineText(simplifyQuoteInner(inner))
+            InlineText(simplifyQuoteInner(inner), allowPreview = false)
         }
     }
 }
@@ -411,17 +498,6 @@ private fun LinkLine(label: String, url: String) {
     Text(anno, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 2.dp))
 }
 
-/** One-line preview of quoted content: media -> placeholders, other bbcode stripped. */
-private fun previewText(content: String): String = content
-    .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
-    .replace(Regex("\\[video\\][\\s\\S]*?\\[/video\\]", RegexOption.IGNORE_CASE), "[视频]")
-    .replace(Regex("\\[audio\\][\\s\\S]*?\\[/audio\\]", RegexOption.IGNORE_CASE), "[音频]")
-    .replace(Regex("\\[file=[^\\]]*\\][\\s\\S]*?\\[/file\\]", RegexOption.IGNORE_CASE), "[附件]")
-    .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")
-    .replace(Regex("\\s+"), " ")
-    .trim()
-    .take(80)
-
 /** Compact reply preview rendered from reply_details (mirrors the userscript). */
 @Composable
 fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
@@ -435,7 +511,7 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
-        val thumb = reply.firstImage
+        val thumb = reply.firstImage.takeUnless { reply.firstImageMasked || reply.content.contains("[mask]", true) }
         if (!thumb.isNullOrBlank()) {
             AsyncImage(
                 model = thumb,
@@ -459,8 +535,8 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = previewText(reply.content),
+            MessagePreview(
+                content = reply.content,
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
@@ -468,4 +544,38 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+private val previewCode = Regex("""\((?:(?:bgm|musume_|blake_)\d+|bmoC[A-Za-z0-9_-]+)\)""")
+
+/** Previews share the pixel renderer without taking taps away from the parent row. */
+@Composable
+internal fun MessagePreview(
+    content: String,
+    style: TextStyle,
+    color: Color = Color.Unspecified,
+    modifier: Modifier = Modifier,
+    maxLines: Int,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+) {
+    val preview = remember(content) {
+        val text = messagePreview(content)
+        val inline = mutableMapOf<String, InlineTextContent>()
+        val annotated = buildAnnotatedString {
+            var start = 0
+            for (match in previewCode.findAll(text)) {
+                val token = match.value
+                val icon = if (token.startsWith("(bmoC")) bmoInline(token)
+                    else smileyInline(Smilies.urlFor(token) ?: continue, large = false)
+                append(text.substring(start, match.range.first))
+                inline[token] = icon
+                appendInlineContent(token, token)
+                start = match.range.last + 1
+            }
+            append(text.substring(start))
+        }
+        InlineResult(annotated, inline)
+    }
+    Text(preview.annotated, modifier = modifier, inlineContent = preview.inline, style = style, color = color,
+        maxLines = maxLines, overflow = overflow)
 }

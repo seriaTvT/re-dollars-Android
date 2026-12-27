@@ -1,12 +1,33 @@
 package mk.ry.redollars.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.material3.TextButton
+import kotlinx.coroutines.delay
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
+import androidx.compose.material3.TopAppBarDefaults
+import coil3.compose.AsyncImage
+import mk.ry.redollars.ui.render.avatarUrl
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +52,7 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ripple
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,8 +81,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
+import mk.ry.redollars.net.visibleTo
+import androidx.compose.runtime.rememberUpdatedState
 import mk.ry.redollars.ChatViewModel
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.net.WsUser
@@ -78,30 +104,68 @@ fun ChatScreen(
     onOpenLogin: () -> Unit,
 ) {
     val connected by vm.connected.collectAsState()
+    val offline by vm.offline.collectAsState()
+    val syncFailed by vm.syncFailed.collectAsState()
+    val retrySeconds by vm.retrySeconds.collectAsState()
+    var focusRequest by remember { mutableIntStateOf(0) }
     val onlineCount by vm.onlineCount.collectAsState()
-    val messages by vm.messages.collectAsState()
+    val window by vm.messageWindow.collectAsState()
     val typingUsers by vm.typingUsers.collectAsState()
     val notifications by vm.notifications.collectAsState()
     val favorites by vm.favorites.collectAsState()
     val onlineUsers by vm.onlineUsers.collectAsState()
     var showDebug by rememberSaveable { mutableStateOf(false) }
     var showNotifications by rememberSaveable { mutableStateOf(false) }
+    var showCalendar by remember { mutableStateOf(false) }
+    val dateScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    if (showCalendar) HistoryDatePicker(onDate = { selected ->
+        dateScope.launch {
+            val id = try {
+                vm.firstOn(selected)
+            } catch (_: Exception) {
+                ensureActive()
+                android.widget.Toast.makeText(context, "日期查询失败，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            if (id != null) vm.pendingJumpId = id
+            else android.widget.Toast.makeText(context, "当天没有消息", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }, close = { showCalendar = false })
+    val blocked by vm.blockedUsers.collectAsState()
     var showSearch by rememberSaveable { mutableStateOf(false) }
+    var showListen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(vm) {
+        vm.openListen.collect { open ->
+            if (open) {
+                showListen = true
+                vm.openListen.value = false
+            }
+        }
+    }
     var showGallery by rememberSaveable { mutableStateOf(false) }
     var showBlockManager by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
             ChatTopBar(
+                avatar = vm.session?.avatar,
+                onSettings = { vm.showAccount = true },
                 connected = connected,
+                offline = offline,
+                syncFailed = syncFailed,
+                retrySeconds = retrySeconds,
+                onRetry = vm::retryConnection,
                 onlineCount = onlineCount,
                 notificationCount = notifications.size,
                 debugOn = showDebug,
                 onToggleDebug = { showDebug = !showDebug },
                 onSearch = { showSearch = true },
+                onCalendar = { showCalendar = true },
+                onListen = { showListen = true },
                 onGallery = { showGallery = true },
                 onBlockManager = { showBlockManager = true },
-                onNotifications = { showNotifications = true },
+                onNotifications = { if (vm.authReady) showNotifications = true else onOpenLogin() },
                 // Logged in: open the account sheet (status + logout). Logged out: the
                 // login WebView, as before.
                 onAccount = { if (vm.session != null) vm.showAccount = true else onOpenLogin() },
@@ -111,10 +175,16 @@ fun ChatScreen(
             ChatComposer(
                 value = vm.composerValue,
                 onValueChange = vm::onComposerChanged,
-                enabled = vm.session != null,
+                uid = vm.session?.uid,
+                sending = vm.sending,
+                uploading = vm.uploading,
+                restoring = vm.restoring,
+                waitingForNetwork = vm.waitingForNetwork,
                 // Diagnostic statuses (post/edit pipeline, internal ids) only surface
                 // when the debug panel is enabled.
-                status = if (vm.sendStatusIsDebug && !showDebug) null else vm.sendStatus,
+                status = if (vm.restoring || (vm.sendStatusIsDebug && !showDebug)) null else vm.sendStatus,
+                focusRequest = focusRequest,
+                onJumpTo = { vm.pendingJumpId = it },
                 replyTo = vm.replyTo,
                 onCancelReply = vm::cancelReply,
                 editing = vm.editing != null,
@@ -130,7 +200,7 @@ fun ChatScreen(
                 onAttachFile = vm::attachFile,
                 recordingVoice = vm.recordingVoice,
                 recordSeconds = vm.recordSeconds,
-                voiceDraft = vm.voiceDraft,
+                voiceDraft = vm.voiceDraft.takeIf { vm.editing == null },
                 onStartVoice = vm::startVoiceRecording,
                 onStopVoice = vm::stopVoiceRecording,
                 onCancelVoice = vm::cancelVoiceRecording,
@@ -140,21 +210,28 @@ fun ChatScreen(
         },
     ) { inner ->
         Column(Modifier.padding(inner).fillMaxSize()) {
+            ListenStrip(vm) { showListen = true }
             AnimatedVisibility(visible = showDebug) {
                 DebugPanel(vm.logs, connected, onlineCount, vm.session)
             }
             MessageList(
-                messages = messages,
+                liveMessages = window.visible,
+                blocked = blocked,
+                fetchContext = vm::historyContext,
+                restoring = vm.restoring,
+                oldestId = window.oldestId,
                 ownUid = vm.session?.uid,
                 canModify = vm.authReady,
                 onlineUsers = onlineUsers,
                 onShowProfile = { vm.profileUid = it },
-                onMention = { vm.mentionUser(it.uid, it.nickname) },
+                onMention = { vm.mentionUser(it.uid, it.nickname); focusRequest++ },
+                historyFailed = vm.historyFailed,
+                historyExhausted = window.oldestId != null && window.oldestId == vm.exhaustedAt,
                 loadingOlder = vm.loadingOlder,
                 onLoadOlder = vm::loadOlder,
                 onReact = vm::toggleReaction,
-                onReply = vm::startReply,
-                onEdit = vm::startEdit,
+                onReply = { vm.startReply(it); focusRequest++ },
+                onEdit = { vm.startEdit(it); focusRequest++ },
                 onDelete = vm::deleteMessage,
                 onJumpTo = { vm.pendingJumpId = it },
                 jumpToId = vm.pendingJumpId,
@@ -166,7 +243,17 @@ fun ChatScreen(
     }
 
     if (showSearch) {
-        SearchSheet(search = vm::searchMessages, onDismiss = { showSearch = false })
+        SearchSheet(
+            search = vm::searchMessages,
+            onOpen = { showSearch = false; vm.pendingJumpId = it },
+            onDismiss = { showSearch = false },
+        )
+    }
+    if (showListen) {
+        ListenSheet(vm, onDismiss = { showListen = false }, onLogin = {
+            showListen = false
+            onOpenLogin()
+        })
     }
     if (showGallery) {
         GallerySheet(fetch = vm::fetchGallery, onDismiss = { showGallery = false })
@@ -187,15 +274,21 @@ fun ChatScreen(
     }
 
     if (vm.showAccount) {
-        vm.session?.let { s ->
-            AccountSheet(
-                session = s,
-                authReady = vm.authReady,
-                loadProfile = vm::loadProfile,
-                onLogout = vm::logout,
-                onDismiss = { vm.showAccount = false },
-            )
-        }
+        val realtime by vm.realtime.collectAsState()
+        AccountSheet(
+            realtime = realtime,
+            onRealtime = vm::toggleRealtime,
+            session = vm.session,
+            mode = vm.themeMode,
+            onMode = vm::selectMode,
+            dynamicColor = vm.dynamicColor,
+            onToggleColor = vm::toggleDynamicColor,
+            chatSize = vm.chatSize,
+            onSize = vm::selectChatSize,
+            onBlockManager = { vm.showAccount = false; showBlockManager = true },
+            onLogout = vm::logout,
+            onDismiss = { vm.showAccount = false },
+        )
     }
 
     vm.profileUid?.let { uid ->
@@ -229,31 +322,67 @@ fun ChatScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatTopBar(
+    avatar: String?,
+    onSettings: () -> Unit,
     connected: Boolean,
+    offline: Boolean,
+    syncFailed: Boolean,
+    retrySeconds: Int,
+    onRetry: () -> Unit,
     onlineCount: Int,
     notificationCount: Int,
     debugOn: Boolean,
     onToggleDebug: () -> Unit,
     onSearch: () -> Unit,
+    onCalendar: () -> Unit,
+    onListen: () -> Unit,
     onGallery: () -> Unit,
     onBlockManager: () -> Unit,
     onNotifications: () -> Unit,
     onAccount: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.surface),
+        navigationIcon = {
+            IconButton(onClick = onAccount, modifier = Modifier.padding(start = 6.dp)) {
+                Box(
+                    Modifier.size(40.dp).border(1.5.dp, cs.primary, CircleShape)
+                        .padding(3.dp).clip(CircleShape).background(cs.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (avatar.isNullOrBlank()) {
+                        Icon(Icons.Filled.AccountCircle, "账号", tint = cs.primary)
+                    } else {
+                        AsyncImage(avatarUrl(avatar), "账号", contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+        },
         title = {
-            Column {
+            Column(Modifier.clip(RoundedCornerShape(8.dp)).then(
+                if (!offline && (retrySeconds > 0 || syncFailed)) Modifier.clickable(onClickLabel = "重试连接或同步", onClick = onRetry)
+                else Modifier
+            )) {
                 Text(
-                    text = "Dollars",
-                    style = MaterialTheme.typography.titleMedium,
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = cs.primary)) { append("Re:") }
+                        append("Dollars")
+                    },
+                    maxLines = 1,
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 19.sp, letterSpacing = (-0.5).sp),
                     fontWeight = FontWeight.Bold,
                 )
-                StatusLine(connected, onlineCount)
+                StatusLine(connected, onlineCount, retrySeconds, offline, syncFailed)
             }
         },
         actions = {
+            IconButton(onClick = onListen, modifier = Modifier.size(40.dp)) {
+                MusicGlyph()
+            }
             IconButton(onClick = onSearch) {
-                Icon(Icons.Filled.Search, contentDescription = "Search")
+                Icon(Icons.Filled.Search, contentDescription = "搜索")
             }
             IconButton(onClick = onNotifications) {
                 BadgedBox(
@@ -263,18 +392,19 @@ private fun ChatTopBar(
                         }
                     },
                 ) {
-                    Icon(Icons.Filled.Notifications, contentDescription = "Notifications")
+                    Icon(Icons.Filled.Notifications, contentDescription = "通知")
                 }
-            }
-            IconButton(onClick = onAccount) {
-                Icon(Icons.Filled.AccountCircle, contentDescription = "Account")
             }
             Box {
                 var showMenu by remember { mutableStateOf(false) }
                 IconButton(onClick = { showMenu = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                    Icon(Icons.Filled.MoreVert, contentDescription = "更多")
                 }
                 DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("按日期跳转") },
+                        onClick = { showMenu = false; onCalendar() },
+                    )
                     DropdownMenuItem(
                         text = { Text("图片墙") },
                         onClick = {
@@ -290,6 +420,10 @@ private fun ChatTopBar(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("外观与账号") },
+                        onClick = { showMenu = false; onSettings() },
+                    )
+                    DropdownMenuItem(
                         text = { Text(if (debugOn) "隐藏调试信息" else "调试信息") },
                         onClick = {
                             showMenu = false
@@ -303,17 +437,23 @@ private fun ChatTopBar(
 }
 
 @Composable
-private fun StatusLine(connected: Boolean, onlineCount: Int) {
+private fun StatusLine(connected: Boolean, onlineCount: Int, retrySeconds: Int, offline: Boolean, syncFailed: Boolean) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier
-                .size(8.dp)
+                .size(7.dp)
                 .clip(CircleShape)
-                .background(if (connected) Color(0xFF34C759) else Color(0xFFFF9F0A)),
+                .background(if (connected && !syncFailed && !offline) Color(0xFF30BE90) else Color(0xFFFF9F0A)),
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            text = if (connected) "$onlineCount online" else "reconnecting…",
+            text = when {
+                offline -> "离线 · 等待网络"
+                connected && syncFailed -> "同步失败 · 重试"
+                connected -> "$onlineCount 人在线"
+                retrySeconds > 0 -> "${retrySeconds}s 后重连 · 重试"
+                else -> "正在连接…"
+            },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -322,13 +462,19 @@ private fun StatusLine(connected: Boolean, onlineCount: Int) {
 
 @Composable
 private fun MessageList(
-    messages: List<MessageDto>,
+    liveMessages: List<MessageDto>,
+    blocked: Set<Long>,
+    fetchContext: suspend (Long) -> mk.ry.redollars.net.HistoryPage?,
+    restoring: Boolean,
+    oldestId: Long?,
     ownUid: Long?,
     canModify: Boolean,
     onlineUsers: Set<Long>,
     onShowProfile: (Long) -> Unit,
     onMention: (MessageDto) -> Unit,
     loadingOlder: Boolean,
+    historyFailed: Boolean,
+    historyExhausted: Boolean,
     onLoadOlder: () -> Unit,
     onReact: (Long, String) -> Unit,
     onReply: (MessageDto) -> Unit,
@@ -340,109 +486,182 @@ private fun MessageList(
     typingUsers: List<WsUser>,
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    // "At bottom" = the last item is the last visible one (or the list is empty).
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            last == null || last.index >= info.totalItemsCount - 1
+    val liveState = rememberLazyListState()
+    val archiveState = rememberLazyListState()
+    val history = remember(ownUid) { HistoryNavigation(fetchContext) }
+    val page = history.page
+    val archive = page != null
+    val messages = remember(page, blocked, liveMessages) {
+        page?.messages?.mapNotNull { it.visibleTo(blocked) } ?: liveMessages
+    }
+    val listState = if (archive) archiveState else liveState
+    val atBottom by remember(listState) { derivedStateOf { !listState.canScrollForward } }
+    val store = remember(ownUid) { ReadingStore(context, ownUid) }
+    val saved = remember(store) { store.load() }
+    var lastReadId by remember(store) { mutableStateOf(saved.read.takeIf { it > 0 }) }
+    var initialized by remember(store) { mutableStateOf(false) }
+    var pinned by remember(store) { mutableStateOf(true) }
+    var restoreId by remember(store) { mutableStateOf(saved.id.takeIf { it > 0 }) }
+    var highlight by remember { mutableStateOf<Long?>(null) }
+    val target = jumpToId ?: restoreId
+    val newest = liveMessages.lastOrNull()?.id
+    val historyHeader = page?.before ?: (loadingOlder || historyFailed || historyExhausted)
+    val liveHeader by rememberUpdatedState(loadingOlder || historyFailed || historyExhausted)
+    val unread = remember(liveMessages, lastReadId, ownUid) {
+        unreadMessages(liveMessages, lastReadId, ownUid)
+    }
+    val firstUnread = unread.firstOrNull()?.id
+    fun clearTarget() {
+        restoreId = null
+        onJumpHandled()
+    }
+    fun latest() {
+        history.reset()
+        clearTarget()
+        pinned = true
+        initialized = true
+        scope.launch {
+            androidx.compose.runtime.withFrameNanos { }
+            liveState.scrollToItem(liveMessages.lastIndex.coerceAtLeast(0) + if (liveHeader) 1 else 0,
+                liveState.layoutInfo.viewportSize.height)
         }
     }
-
-    // Whether new messages should keep pinning the list to the bottom. We can't read
-    // `atBottom` when a message arrives: by then the LazyColumn has already re-laid-out
-    // with the new item below the fold, so `atBottom` reads false and the scroll never
-    // fires. Instead we latch intent here — only a user-driven scroll away from the
-    // bottom releases the pin; an append (which never sets isScrollInProgress) keeps it.
-    var stickToBottom by remember { mutableStateOf(true) }
-    LaunchedEffect(listState) {
-        snapshotFlow { atBottom to listState.isScrollInProgress }
-            .collect { (bottom, scrolling) ->
-                when {
-                    bottom -> stickToBottom = true
-                    scrolling -> stickToBottom = false
-                }
-            }
+    androidx.activity.compose.BackHandler(archive || history.loading || history.error != null) {
+        history.reset()
+        clearTarget()
+        if (!initialized) latest()
+    }
+    LaunchedEffect(highlight) {
+        delay(1600)
+        highlight = null
+    }
+    LaunchedEffect(store, restoring, newest != null, target) {
+        if (initialized || newest == null || (!restoring && target != null)) return@LaunchedEffect
+        liveState.scrollToItem(liveMessages.lastIndex + if (liveHeader) 1 else 0, liveState.layoutInfo.viewportSize.height)
+        if (!restoring) initialized = true
     }
 
-    var newCount by remember { mutableStateOf(0) }
-    var prevLastId by remember { mutableStateOf(0L) }
-    var initialized by remember { mutableStateOf(false) }
-
-    // Track the newest id, not the list size: history prepends grow the list from the
-    // top and must neither auto-scroll nor count toward the "new messages" badge.
-    LaunchedEffect(messages) {
-        val lastId = messages.lastOrNull()?.id ?: return@LaunchedEffect
-        when {
-            !initialized -> {
-                listState.scrollToItem(messages.size - 1) // land at the bottom on first load
-                initialized = true
-            }
-            lastId > prevLastId -> {
-                if (stickToBottom) listState.animateScrollToItem(messages.size - 1)
-                else newCount += messages.count { it.id > prevLastId }
-            }
+    val index = remember(messages, target) { if (target == null) -1 else messages.indexOfFirst { it.id == target } }
+    val inLive = remember(liveMessages, target) { target != null && liveMessages.any { it.id == target } }
+    LaunchedEffect(store, restoring, target, index, archive, inLive, historyHeader, oldestId != null) {
+        if (target == null || restoring) return@LaunchedEffect
+        if (jumpToId == null && oldestId == null) {
+            // Give Room a chance to restore an offline anchor before fetching context.
+            delay(400)
         }
-        prevLastId = lastId
-    }
-
-    // Reaching the bottom (manually or via the pill) clears the unread badge.
-    LaunchedEffect(atBottom) { if (atBottom) newCount = 0 }
-
-    // Jump to a notification's message when it's in the loaded window (the spinner
-    // header shifts list indices by one while visible).
-    LaunchedEffect(jumpToId, messages) {
-        val target = jumpToId ?: return@LaunchedEffect
-        val index = messages.indexOfFirst { it.id == target }
-        val oldestLoaded = messages.firstOrNull()?.id ?: Long.MAX_VALUE
         when {
             index >= 0 -> {
-                listState.animateScrollToItem(index + if (loadingOlder) 1 else 0)
-                onJumpHandled()
+                if (!archive) pinned = false
+                val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+                val offset = if (jumpToId == null) saved.offset else -viewport / 5
+                val row = index + if (historyHeader) 1 else 0
+                if (!initialized || jumpToId == null || archive) listState.scrollToItem(row, offset)
+                else listState.animateScrollToItem(row, offset)
+                if (jumpToId != null) highlight = target
+                history.error = null
+                initialized = true
+                if (!archive) pinned = !listState.canScrollForward
+                clearTarget()
             }
-            // Older than the loaded window: page back and re-run when messages change.
-            messages.isNotEmpty() && target < oldestLoaded -> onLoadOlder()
-            // Should be in range but missing (e.g. deleted): give up quietly.
-            messages.isNotEmpty() -> onJumpHandled()
+            inLive -> history.reset()
+            page?.messages?.any { it.id == target } == true -> {
+                android.widget.Toast.makeText(context, "消息已被屏蔽", android.widget.Toast.LENGTH_SHORT).show()
+                history.reset()
+                clearTarget()
+            }
+            else -> history.load(target)
+        }
+    }
+    LaunchedEffect(listState, store, target) {
+        listState.interactionSource.interactions.collect {
+            if (it is DragInteraction.Start) {
+                if (!archive) pinned = false
+                if (target != null) history.cancelRequest()
+                clearTarget()
+                initialized = true
+            }
+        }
+    }
+    LaunchedEffect(store, initialized, target, archive, restoring) {
+        if (!initialized || target != null || restoring) return@LaunchedEffect
+        snapshotFlow {
+            if (!listState.isScrollInProgress && !archive && !listState.canScrollForward) {
+                readingPoint(listState, (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.key as? Long)
+                    ?: lastReadId ?: 0L, true)
+            } else readingPoint(listState, lastReadId ?: 0L, !archive)
+        }.collect { point ->
+            if (point != null && (point.id == 0L || archive || !pinned)) {
+                if (point.id == 0L) {
+                    pinned = true
+                    lastReadId = point.read
+                }
+                store.save(point)
+            }
         }
     }
 
-    // Nearing the top pages in older history (VM guards re-entrancy/exhaustion).
-    LaunchedEffect(listState) {
-        snapshotFlow { initialized && listState.firstVisibleItemIndex <= 3 }
-            .filter { it }
-            .collect { onLoadOlder() }
+    LaunchedEffect(liveState, target, archive, historyFailed, oldestId, loadingOlder, store) {
+        if (archive || target != null || historyFailed || loadingOlder || oldestId == null || liveMessages.isEmpty()) return@LaunchedEffect
+        snapshotFlow { initialized && liveState.firstVisibleItemIndex <= 3 }
+            .filter { it }.collect { onLoadOlder() }
     }
 
-    // Keep the newest message visible while the viewport shrinks (IME opening, reply
-    // strip appearing…): each shrink re-pins the bottom. Gate on the stickToBottom
-    // latch, not atBottom — a large shrink step can push the last item fully off
-    // screen for a frame, which breaks atBottom and used to stall the re-pin midway
-    // through the IME animation, leaving the newest messages behind the keyboard.
-    LaunchedEffect(listState) {
-        var lastHeight = 0
-        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
-            if (height in 1 until lastHeight && stickToBottom) {
-                val total = listState.layoutInfo.totalItemsCount
-                if (total > 0) listState.scrollToItem(total - 1)
-            }
-            lastHeight = height
+    LaunchedEffect(store, archive, target) {
+        if (archive || target != null) return@LaunchedEffect
+        snapshotFlow {
+            val info = liveState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            if (!initialized || !pinned || liveState.isScrollInProgress ||
+                !liveState.canScrollForward || last == null) null
+            else Triple(info.totalItemsCount, info.viewportSize.height, last.offset + last.size)
+        }.collect { layout ->
+            if (layout != null && pinned && !liveState.isScrollInProgress)
+                liveState.scrollToItem(layout.first - 1, layout.second)
         }
     }
 
-    Box(modifier.fillMaxSize()) {
+    val cs = MaterialTheme.colorScheme
+    val backdrop = Brush.verticalGradient(listOf(cs.primary.copy(alpha = .045f), cs.background,
+        cs.tertiary.copy(alpha = .045f)))
+    Box(modifier.fillMaxSize().background(backdrop)) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(vertical = 6.dp),
         ) {
-            if (loadingOlder) {
+            if (!archive && messages.isEmpty() && !historyHeader && oldestId != null) {
+                item(key = "filtered") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = onLoadOlder) { Text("当前记录均已屏蔽，加载更早消息") }
+                    }
+                }
+            }
+            if (page?.before == true) {
+                item(key = "context-start") {
+                    TextButton(modifier = Modifier.fillMaxWidth(), enabled = !history.loading,
+                        onClick = {
+                            scope.launch {
+                                // At index zero the stable key is the button, not the message.
+                                // Move the anchor to the first message before prepending.
+                                if (listState.firstVisibleItemIndex == 0 && messages.isNotEmpty()) {
+                                    listState.scrollToItem(1)
+                                }
+                                history.load(page.messages.first().id, true)
+                            }
+                        }) {
+                        Text("加载更早消息")
+                    }
+                }
+            } else if (!archive && historyHeader) {
                 item(key = "history-spinner") {
                     Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        when {
+                            loadingOlder -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                            historyFailed -> TextButton(onClick = onLoadOlder) { Text("加载失败，点击重试") }
+                            else -> Text("已到最早的消息", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
@@ -452,11 +671,27 @@ private fun MessageList(
                 if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
                     DayDivider(m.timestamp)
                 }
+                if (m.id == firstUnread) {
+                    Box(Modifier.fillMaxWidth().background(cs.primaryContainer).padding(4.dp),
+                        contentAlignment = Alignment.Center) {
+                        Text("以下是新消息", style = MaterialTheme.typography.labelMedium, color = cs.onPrimaryContainer)
+                    }
+                }
+                val tint by animateColorAsState(
+                    if (highlight == m.id) cs.primary.copy(alpha = .19f) else Color.Transparent,
+                    animationSpec = tween(260),
+                )
+                val first = m.id == firstUnread || !groupable(prev, m)
+                val last = (firstUnread != null && next?.id == firstUnread) || !groupable(m, next)
+                val own = ownUid == m.uid
                 MessageRow(
+                    modifier = Modifier.background(tint),
                     m = m,
-                    isOwn = ownUid != null && m.uid == ownUid,
-                    firstInGroup = !groupable(prev, m),
-                    lastInGroup = !groupable(m, next),
+                    isOwn = own,
+                    firstInGroup = first,
+                    lastInGroup = last,
+                    showTime = if (own) last || next?.timestamp?.div(60) != m.timestamp / 60
+                        else first || prev?.timestamp?.div(60) != m.timestamp / 60,
                     ownUid = ownUid,
                     canModify = canModify,
                     online = m.uid in onlineUsers,
@@ -469,6 +704,30 @@ private fun MessageList(
                     onJumpTo = onJumpTo,
                 )
             }
+            if (page?.after == true) {
+                item(key = "context-end") {
+                    TextButton(modifier = Modifier.fillMaxWidth(), enabled = !history.loading,
+                        onClick = { scope.launch { history.load(page.messages.last().id, false) } }
+                    ) { Text("加载后续消息") }
+                }
+            }
+        }
+        if (history.loading || history.error != null) {
+            Surface(Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
+                shape = CircleShape, shadowElevation = 3.dp, color = cs.surfaceContainerHigh) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(history.error ?: "正在定位…",
+                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp), style = MaterialTheme.typography.labelMedium)
+                    if (history.error != null && target != null) TextButton(onClick = {
+                        scope.launch { history.load(target) }
+                    }) { Text("重试") }
+                }
+            }
+        }
+        if (oldestId == null && !archive && target == null) {
+
+            Text("等待聊天消息…", Modifier.align(Alignment.Center),
+                color = cs.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
 
         // Typing indicator floats over the list (FloatingUI.tsx parity): it must never
@@ -481,18 +740,17 @@ private fun MessageList(
             TypingIndicator(typingUsers)
         }
 
-        // Telegram-style jump-to-latest button (web #dollars-scroll-bottom-btn): shown
-        // whenever the user is away from the live edge, with the unread count badged.
         AnimatedVisibility(
-            visible = !atBottom && initialized,
+            visible = archive || history.error != null || (!atBottom && initialized),
             enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.8f, animationSpec = tween(150)),
             exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.8f, animationSpec = tween(120)),
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp),
         ) {
-            ScrollToBottomButton(newCount) {
-                scope.launch { listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0)) }
-                newCount = 0
-            }
+            ScrollToBottomButton(
+                unreadCount = unread.size,
+                onClick = { latest() },
+                onFirstUnread = firstUnread?.let { id -> { onJumpTo(id) } },
+            )
         }
     }
 }
@@ -515,27 +773,50 @@ private fun DayDivider(timestampSec: Long) {
 }
 
 @Composable
-private fun ScrollToBottomButton(unread: Int, onClick: () -> Unit) {
-    BadgedBox(
-        badge = {
-            if (unread > 0) {
-                Badge { Text(if (unread > 99) "99+" else "$unread") }
-            }
-        },
+private fun ScrollToBottomButton(
+    unreadCount: Int,
+    onClick: () -> Unit,
+    onFirstUnread: (() -> Unit)?,
+) {
+    val cs = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier.size(48.dp).combinedClickable(
+            interactionSource = interactions,
+            indication = null,
+            role = Role.Button,
+            onClick = onClick,
+            onLongClickLabel = if (onFirstUnread != null) "跳到第一条未读消息" else null,
+            onLongClick = onFirstUnread,
+        ),
+        contentAlignment = Alignment.Center,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.primary,
+            color = cs.surfaceContainerHigh,
+            contentColor = cs.primary,
             shape = CircleShape,
             shadowElevation = 4.dp,
-            modifier = Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onClick),
+            modifier = Modifier.size(44.dp),
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            // Keep the ripple inside the round surface without clipping the badge or shadow.
+            Box(Modifier.indication(interactions, ripple()), contentAlignment = Alignment.Center) {
                 Icon(
                     Icons.Filled.KeyboardArrowDown,
                     contentDescription = "跳转到最新消息",
                     modifier = Modifier.size(26.dp),
                 )
+            }
+        }
+        if (unreadCount > 0) {
+            Badge(
+                modifier = Modifier.align(Alignment.TopCenter).offset(y = (-6).dp)
+                    .border(2.dp, cs.surfaceContainerHigh, CircleShape),
+                containerColor = cs.primary,
+                contentColor = cs.onPrimary,
+            ) {
+                Text(if (unreadCount > 99) "99+" else unreadCount.toString(),
+                    Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -544,7 +825,7 @@ private fun ScrollToBottomButton(unread: Int, onClick: () -> Unit) {
 /** Consecutive messages from the same author within 300s render as one bubble group. */
 private fun groupable(a: MessageDto?, b: MessageDto?): Boolean {
     if (a == null || b == null) return false
-    return a.uid == b.uid && (b.timestamp - a.timestamp) in 0..300
+    return a.uid == b.uid && sameDay(a.timestamp, b.timestamp) && (b.timestamp - a.timestamp) in 0..300
 }
 
 private fun sameDay(a: Long, b: Long): Boolean {

@@ -30,15 +30,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import mk.ry.redollars.net.NotificationItem
 import mk.ry.redollars.ui.render.avatarUrl
-
-/** One-line BBCode-stripped preview (same reductions as the web notifier). */
-private fun previewOf(content: String): String = content
-    .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
-    .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
-    .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")
-    .replace(Regex("\\s+"), " ")
-    .trim()
-    .ifEmpty { "…" }
+import mk.ry.redollars.ui.render.MessagePreview
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,20 +46,20 @@ fun NotificationsSheet(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Notifications (${notifications.size})",
+                text = "通知 (${notifications.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             if (notifications.isNotEmpty()) {
-                TextButton(onClick = onMarkAllRead) { Text("Mark all read") }
+                TextButton(onClick = onMarkAllRead) { Text("全部已读") }
             }
         }
 
         if (notifications.isEmpty()) {
             Box(Modifier.fillMaxWidth().padding(vertical = 40.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "No unread notifications",
+                    text = "暂无未读通知",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -111,7 +103,7 @@ private fun NotificationRow(item: NotificationItem, onClick: () -> Unit) {
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (item.type == "reply") "replied" else "mentioned you",
+                    text = if (item.type == "reply") "回复了你" else "提到了你",
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.primary,
                 )
@@ -124,8 +116,8 @@ private fun NotificationRow(item: NotificationItem, onClick: () -> Unit) {
                     color = cs.onSurfaceVariant,
                 )
             }
-            Text(
-                text = previewOf(item.content),
+            MessagePreview(
+                content = item.content,
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
                 maxLines = 2,

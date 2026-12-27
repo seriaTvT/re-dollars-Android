@@ -27,6 +27,7 @@ data class MessageEntity(
     val replyJson: String?,
     /** List<ReactionDto> serialized to JSON, or null when empty. */
     val reactionsJson: String?,
+    val previewsJson: String? = null,
 )
 
 fun MessageDto.toEntity() = MessageEntity(
@@ -41,6 +42,7 @@ fun MessageDto.toEntity() = MessageEntity(
     isDeleted = isDeleted,
     replyToId = replyToId,
     replyJson = replyDetails?.let { AppJson.encodeToString(ReplyDetails.serializer(), it) },
+    previewsJson = linkPreviews.takeIf { it.isNotEmpty() }?.let { AppJson.encodeToString(it) },
     reactionsJson = reactions.takeIf { it.isNotEmpty() }
         ?.let { AppJson.encodeToString(reactionsSerializer, it) },
 )
@@ -59,6 +61,9 @@ fun MessageEntity.toDto() = MessageDto(
     replyDetails = replyJson?.let {
         runCatching { AppJson.decodeFromString(ReplyDetails.serializer(), it) }.getOrNull()
     },
+    linkPreviews = previewsJson?.let {
+        runCatching { AppJson.decodeFromString<Map<String, mk.ry.redollars.net.LinkPreview>>(it) }.getOrNull()
+    }.orEmpty(),
     reactions = reactionsJson?.let {
         runCatching { AppJson.decodeFromString(reactionsSerializer, it) }.getOrNull()
     } ?: emptyList(),

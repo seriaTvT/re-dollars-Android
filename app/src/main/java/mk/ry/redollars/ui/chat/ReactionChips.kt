@@ -1,5 +1,12 @@
 package mk.ry.redollars.ui.chat
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -31,6 +38,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import mk.ry.redollars.ui.render.SmileyImage
 import coil3.compose.AsyncImage
 import mk.ry.redollars.bmo.BmoImage
 import mk.ry.redollars.net.ReactionDto
@@ -55,6 +63,12 @@ fun ReactionChips(
     onToggle: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Only animate additions observed while this row is on screen.
+    val known = remember { reactions.mapTo(mutableSetOf()) { it.emoji } }
+    androidx.compose.runtime.SideEffect {
+        known.clear()
+        reactions.mapTo(known) { it.emoji }
+    }
     if (reactions.isEmpty()) return
     val groups = remember(reactions, ownUid) {
         reactions.groupBy { it.emoji }.map { (emoji, list) ->
@@ -63,15 +77,24 @@ fun ReactionChips(
     }
     FlowRow(modifier.padding(top = 2.dp)) {
         groups.forEach { group ->
-            ReactionChip(group) { onToggle(group.emoji) }
+            key(group.emoji) { ReactionChip(group, group.emoji !in known) { onToggle(group.emoji) } }
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ReactionChip(group: ReactionGroup, onClick: () -> Unit) {
+private fun ReactionChip(group: ReactionGroup, inserted: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val background by animateColorAsState(if (group.mine) cs.primaryContainer else cs.surfaceContainerHigh)
+    val scale = remember { Animatable(if (inserted) .65f else 1f) }
+    var previous by remember { mutableStateOf(group) }
+    LaunchedEffect(group) {
+        val added = inserted || group.users.size > previous.users.size || (group.mine && !previous.mine)
+        previous = group
+        if (added) scale.animateTo(1.12f, tween(90))
+        scale.animateTo(1f, spring(dampingRatio = .58f))
+    }
     var showReactors by remember { mutableStateOf(false) }
 
     val withAvatar = remember(group) { group.users.filter { !it.avatar.isNullOrBlank() } }
@@ -82,7 +105,7 @@ private fun ReactionChip(group: ReactionGroup, onClick: () -> Unit) {
 
     Box {
         Surface(
-            color = if (group.mine) cs.primaryContainer else cs.surfaceContainerHigh,
+            color = background,
             contentColor = if (group.mine) cs.onPrimaryContainer else cs.onSurfaceVariant,
             shape = RoundedCornerShape(12.dp),
             border = if (group.mine) {
@@ -90,22 +113,24 @@ private fun ReactionChip(group: ReactionGroup, onClick: () -> Unit) {
             } else null,
             modifier = Modifier
                 .padding(end = 4.dp, bottom = 3.dp)
+                .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
+                .clip(RoundedCornerShape(12.dp))
                 .combinedClickable(
                     onClick = onClick,
                     onLongClick = { showReactors = true },
                 ),
         ) {
             Row(
-                Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val smileySrc = remember(group.emoji) { Smilies.urlFor(group.emoji) }
                 when {
                     // Compact BMO codes composite natively (web: <span class="bmo">).
                     group.emoji.startsWith("(bmoC") ->
-                        BmoImage(group.emoji, Modifier.size(17.dp))
+                        BmoImage(group.emoji, Modifier.size(19.dp))
                     smileySrc != null ->
-                        AsyncImage(model = smileySrc, contentDescription = group.emoji, modifier = Modifier.size(17.dp))
+                        SmileyImage(model = smileySrc, contentDescription = group.emoji, modifier = Modifier.size(19.dp))
                     else -> Text(group.emoji, fontSize = 13.sp)
                 }
 

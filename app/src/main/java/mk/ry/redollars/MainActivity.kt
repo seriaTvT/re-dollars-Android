@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import dagger.hilt.android.AndroidEntryPoint
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,8 +12,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -24,6 +21,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -31,7 +31,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,14 +47,9 @@ import mk.ry.redollars.ui.chat.Lightbox
 import mk.ry.redollars.ui.render.AudioPlayer
 import mk.ry.redollars.ui.render.LocalAudioPlayer
 import mk.ry.redollars.ui.render.LocalImageViewer
+import mk.ry.redollars.ui.render.ImageSet
+import mk.ry.redollars.ui.render.ImageViewer
 import mk.ry.redollars.ui.theme.RedollarsTheme
-
-// Upper bound on how long the splash may cover the cold-start load. Generous enough to
-// let a returning user's hidden auto-login WebView spin up under the splash on slow starts.
-private const val SPLASH_MAX_HOLD_MS = 2500L
-// After the hidden auto-login WebView is inserted, how long its one-time surface-recreation
-// flash takes to pass — kept under the splash so it's never visible over the chat.
-private const val WEBVIEW_FLASH_SETTLE_MS = 500L
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -66,32 +60,20 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
-    // Flipped true once the chat's first content frame has rendered; gates splash dismissal.
-    private var contentDrawn = false
-
     override fun onCreate(savedInstanceState: Bundle?) {
         // Must run before super.onCreate(): shows the branded splash during cold start,
         // then swaps to postSplashScreenTheme (Theme.Redollars) at the first frame.
-        val splash = installSplashScreen()
+        installSplashScreen()
         super.onCreate(savedInstanceState)
-
-        // Hold the splash until the chat has actually drawn its first frame (set from
-        // RedollarsApp below), so we go straight from the branded splash to content with
-        // no blank window-background frames in between. Hard-capped so a stall can never
-        // trap the user on the splash — after the cap we reveal whatever has rendered.
-        val splashStart = SystemClock.uptimeMillis()
-        splash.setKeepOnScreenCondition {
-            !contentDrawn && SystemClock.uptimeMillis() - splashStart < SPLASH_MAX_HOLD_MS
-        }
-
         enableEdgeToEdge()
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         consumeJumpIntent(intent)
-        setContent { RedollarsApp(bmoRenderer, audioPlayer, onContentDrawn = { contentDrawn = true }) }
+        setContent {
+            RedollarsApp(bmoRenderer, audioPlayer) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -100,6 +82,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun consumeJumpIntent(intent: Intent?) {
+        if (intent?.action == mk.ry.redollars.listen.ListenService.OPEN_ROOM) {
+            repo.openListen.value = true
+            intent.action = null
+        }
         val id = intent?.getLongExtra(RedollarsMessagingService.EXTRA_JUMP_MESSAGE_ID, 0L) ?: 0L
         if (id > 0) {
             repo.pushJumpRequests.value = id
@@ -112,63 +98,34 @@ class MainActivity : ComponentActivity() {
 private fun RedollarsApp(
     bmoRenderer: BmoRenderer,
     audioPlayer: AudioPlayer,
-    onContentDrawn: () -> Unit = {},
+    requestNotifications: () -> Unit,
 ) {
-    RedollarsTheme {
+    val vm: ChatViewModel = hiltViewModel()
+    RedollarsTheme(dynamicColor = vm.dynamicColor, mode = vm.themeMode, chatSize = vm.chatSize) {
         Surface(modifier = Modifier.fillMaxSize()) {
-            val vm: ChatViewModel = hiltViewModel()
             LaunchedEffect(Unit) { vm.start() }
-
-            var webView by remember { mutableStateOf<WebView?>(null) }
-            var lightboxUrl by remember { mutableStateOf<String?>(null) }
-
-            // A returning user (logged in on a previous launch) is auto-logged-in silently:
-            // the login WebView is mounted hidden right away and re-derives the session in
-            // the background from saved cookies — no login page, no tap. A first-time user
-            // has no prior session, so nothing heavy is created until they open login/post.
-            val autoLogin = remember { vm.hadPriorSession }
-
-            // Inserting the Bangumi WebView forces a one-time window surface recreation that
-            // briefly blanks the window white. So it is created only when actually needed —
-            // silent auto-login here, or login / first-post on demand — and, for auto-login,
-            // *under the splash* (see the hold below) so that flash is hidden. Once created
-            // it stays mounted for the session so the flash never recurs.
-            var mountWebView by remember { mutableStateOf(autoLogin) }
-
-            // Hold the branded splash over the whole cold-start jank, then lift it straight
-            // onto real content: the system-drawn splash stays smooth while our main thread
-            // is busy, so releasing only once content is ready avoids exposing a blank
-            // window. For auto-login, also wait for the hidden WebView's surface flash to
-            // pass under the splash. Hard-capped in onCreate so a stall can't trap the user.
-            LaunchedEffect(Unit) {
-                vm.messages.first { it.isNotEmpty() }
-                if (autoLogin) {
-                    snapshotFlow { webView != null }.first { it }
-                    delay(WEBVIEW_FLASH_SETTLE_MS)
-                }
-                withFrameNanos { }
-                onContentDrawn()
+            LaunchedEffect(vm.authReady) {
+                if (vm.authReady && vm.shouldAskNotifications()) requestNotifications()
             }
+
+            var webView by remember(vm.pageId) { mutableStateOf<WebView?>(null) }
+            var lightbox by remember { mutableStateOf<ImageSet?>(null) }
+            val viewer = remember { ImageViewer { lightbox = it } }
+
+            var firstFrame by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                firstFrame = true
+            }
+            androidx.activity.compose.BackHandler(vm.showLogin) { vm.dismissLogin() }
 
             LifecycleStartEffect(Unit) {
                 vm.setForeground(true)
                 onStopOrDispose { vm.setForeground(false) }
             }
 
-            // The VM requests the rymk-auth flow after login when no valid backend token
-            // is stored; drive it in the (now visible) login WebView.
-            LaunchedEffect(vm.oauthRequestUrl) {
-                vm.oauthRequestUrl?.let { webView?.loadUrl(it) }
-            }
-
-            // After rymk-auth, the VM asks to return the WebView to the Bangumi origin so
-            // same-origin posting works again.
-            LaunchedEffect(vm.webViewReloadUrl) {
-                vm.webViewReloadUrl?.let { webView?.loadUrl(it); vm.onWebViewReloaded() }
-            }
-
             CompositionLocalProvider(
-                LocalImageViewer provides { url -> lightboxUrl = url },
+                LocalImageViewer provides viewer,
                 LocalBmoRenderer provides bmoRenderer,
                 LocalAudioPlayer provides audioPlayer,
             ) {
@@ -181,34 +138,35 @@ private fun RedollarsApp(
                                 val wv = webView
                                 when {
                                     vm.editing != null -> vm.submitEdit(text)
-                                    info == null -> vm.noteSend("Log in first")
-                                    wv == null -> {
-                                        mountWebView = true   // not preloaded yet; kick it off
-                                        vm.noteSend("One sec — getting ready, try again")
-                                    }
+                                    info == null -> vm.noteSend("请先登录")
+                                    wv == null -> vm.noteSend("正在准备聊天，请稍后重试")
                                     else -> {
-                                        val body = vm.beginSend(text)
-                                        wv.evaluateJavascript(buildPostJs(body), null)
+                                        vm.beginSend(text)?.let { post ->
+                                            wv.evaluateJavascript(buildPostJs(post), null)
+                                        }
                                     }
                                 }
                             },
-                            onOpenLogin = { vm.showLogin = true },
+                            onOpenLogin = vm::openLogin,
                         )
                     }
 
-                    // Persistent Bangumi WebView: full-screen while logging in, kept alive
-                    // (1dp) afterwards so posts run same-origin from the real session.
-                    // Mounted lazily (after first frame, or immediately if login opens) so
-                    // its Chromium init stays off the cold-start critical path.
-                    if (mountWebView || vm.showLogin) {
+                    val url = vm.pageUrl
+                    val id = vm.pageId
+                    if (firstFrame && url != null) androidx.compose.runtime.key(id) {
                         mk.ry.redollars.ui.BangumiWebView(
                             visible = vm.showLogin,
-                            onCreated = { webView = it; mountWebView = true },
-                            onResult = vm::onLoggedIn,
+                            startUrl = url,
+                            onBrowserChanged = { webView = it },
+                            onResult = { if (vm.pageId == id) vm.onLoggedIn(it) },
+                            onGuest = { if (vm.pageId == id) vm.onGuestPage() },
+                            onError = { if (vm.pageId == id) vm.failLogin("页面加载失败，请重试", temporary = true) },
                             onLog = vm::externalLog,
                             onPostResult = vm::onWebPostResult,
-                            onAuthToken = vm::onAuthToken,
-                            onIgnoreList = vm::onIgnoreUsers,
+                            onAuthToken = { token, state ->
+                                if (vm.pageId == id) vm.onAuthorization(token, state)
+                            },
+                            onIgnoreList = { if (vm.pageId == id) vm.onIgnoreUsers(it) },
                             modifier = Modifier.align(Alignment.TopStart),
                         )
                     }
@@ -221,48 +179,66 @@ private fun RedollarsApp(
                                 .statusBarsPadding()
                                 .padding(8.dp),
                         ) {
-                            Icon(Icons.Filled.Close, contentDescription = "Close login")
+                            Icon(Icons.Filled.Close, contentDescription = "取消登录")
                         }
                     }
                 }
             }
 
-            lightboxUrl?.let { url ->
+            if (vm.resend != null) {
+                val echo = vm.possibleEcho
+                AlertDialog(
+                    onDismissRequest = vm::dismissResend,
+                    title = { Text(if (echo == null) "确认重新发送？" else "发现相同消息") },
+                    text = { Text(if (echo == null) "上一次发送尚未确认，重发可能会产生重复消息。"
+                        else "聊天记录里已有相同内容，建议先查看原消息。") },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            vm.dismissResend()
+                            if (echo != null) vm.pendingJumpId = echo
+                        }) { Text(if (echo != null) "查看消息" else "取消") }
+                    },
+                    confirmButton = {
+                        TextButton(enabled = webView != null, onClick = {
+                            val browser = webView ?: return@TextButton
+                            vm.confirmResend()?.let { browser.evaluateJavascript(buildPostJs(it), null) }
+                        }) { Text("仍然重发") }
+                    },
+                )
+            }
+
+            lightbox?.let { images ->
                 Lightbox(
-                    url = url,
-                    onDismiss = { lightboxUrl = null },
-                    onSaveSticker = { vm.addFavorite(url) },
+                    images = images,
+                    onDismiss = { lightbox = null },
+                    onSaveSticker = if (vm.authReady) vm::addFavorite else null,
                 )
             }
         }
     }
 }
 
-/**
- * Same-origin `/dollars?ajax=1` POST run inside the WebView. Matches a real captured
- * request: body is just `message=…` (no formhash — the endpoint authenticates via the
- * chii_auth / chii_sec_id cookies), with X-Requested-With; the browser adds cookies,
- * Origin, Referer and sec-fetch-* automatically.
- */
-private fun buildPostJs(text: String): String {
-    val msg = org.json.JSONObject.quote(text)
+/** Send only from the verified Bangumi document. Never forward page content to logs. */
+private fun buildPostJs(post: ChatViewModel.PendingPost): String {
+    val msg = org.json.JSONObject.quote(post.body)
     return """
-        (function(){
+        (async function(){
+          const report = result => AndroidPost.postMessage(JSON.stringify({id:"${post.id}", result}));
           try {
-            fetch('/dollars?ajax=1', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'X-Requested-With': 'XMLHttpRequest'
-              },
-              body: 'message=' + encodeURIComponent($msg)
-            })
-            .then(function(r){ return r.text().then(function(t){
-              AndroidPost.deliver(JSON.stringify({ ok: r.ok, status: r.status, len: t.length, head: t.slice(0, 160) }));
-            }); })
-            .catch(function(e){ AndroidPost.deliver(JSON.stringify({ ok: false, status: -1, err: String(e) })); });
-          } catch (e) { AndroidPost.deliver(JSON.stringify({ ok: false, status: -2, err: String(e) })); }
+            const hash = document.querySelector('input[name=formhash]')?.value;
+            if (location.origin !== "${mk.ry.redollars.net.Config.BGM_HOST}" ||
+                Number(CHOBITS_UID) !== ${post.uid} || !hash) return report("expired");
+            const response = await fetch('/dollars?ajax=1', {
+              method: 'POST', credentials: 'same-origin',
+              headers: {'X-Requested-With': 'XMLHttpRequest'},
+              body: new URLSearchParams({message: $msg, formhash: hash})
+            });
+            if (response.status === 401 || new URL(response.url).pathname === "/login")
+              return report("expired");
+            if (!response.ok) return report("unknown");
+            const data = await response.json();
+            report(data.status === "ok" ? "sent" : data.status ? "rejected" : "unknown");
+          } catch (e) { report("unknown"); }
         })();
     """.trimIndent()
 }

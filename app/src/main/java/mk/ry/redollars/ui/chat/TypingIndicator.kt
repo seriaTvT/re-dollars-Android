@@ -37,9 +37,9 @@ import mk.ry.redollars.ui.render.avatarUrl
 fun TypingIndicator(users: List<WsUser>, modifier: Modifier = Modifier) {
     if (users.isEmpty()) return
     val label = when (users.size) {
-        1 -> "${users[0].name} is typing"
-        2 -> "${users[0].name} and ${users[1].name} are typing"
-        else -> "${users.size} people are typing"
+        1 -> "${users[0].name} 正在输入"
+        2 -> "${users[0].name} 和 ${users[1].name} 正在输入"
+        else -> "${users.size} 人正在输入"
     }
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),

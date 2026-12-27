@@ -11,10 +11,11 @@ posting goes directly to Bangumi using your logged-in session, the same way the
 ## Features
 
 - Live message stream over WebSocket, with REST-backed history/scrollback and gap recovery on reconnect
-- Sending messages with optimistic bubbles, send/confirm, and retry on failure
+- Same-origin posting with a per-request receipt and draft retention on failure
 - Replies (quote), reactions, edit/delete for your own messages
 - BBCode rendering: text styles, links, `[user]` mentions, `[quote]`, `[img]`/`[video]`/`[audio]`, `[code]`, `[mask]` spoilers, smilies, and BMO emoji
 - Image lightbox, media gallery, in-app search
+- [Listen together](LISTEN_TOGETHER.md) with a shared queue, history, native audio playback and a foreground YouTube player
 - Presence (online count, typing indicators), push notifications (FCM), voice message recording
 - Per-user blocking, account sheet, Material 3 theming with dynamic color and light/dark support
 
@@ -27,9 +28,8 @@ posting goes directly to Bangumi using your logged-in session, the same way the
 ## Setup
 
 1. Open the `re-dollars-Android/` directory in Android Studio and let it sync Gradle.
-2. Push notifications require Firebase: drop your own `app/google-services.json` in place of/next
-   to the existing one, or leave it as-is if you're not touching FCM. The build stays green either
-   way (the `google-services` plugin is only applied if the file exists).
+2. Firebase is optional. Add `app/google-services.json` for FCM delivery. Both the default
+   build and the isolated test APK support mention and reply alerts without Google services.
 3. Release builds are signed using `release.keystore` at the project root, with credentials from
    `local.properties` (`RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`) or the
    matching environment variables. Not needed for debug builds.
@@ -42,15 +42,52 @@ posting goes directly to Bangumi using your logged-in session, the same way the
 ```bash
 ./gradlew assembleDebug      # debug APK
 ./gradlew installDebug       # install on a connected device/emulator
+./gradlew -PisolatedTest installDebug  # separate .sandbox package without Firebase config
+./gradlew testDebugUnitTest
 ./gradlew assembleRelease    # signed release APK
 ```
 
+## Background mentions and replies
+
+After verified login, allow notifications. The default JobScheduler task requests an unread
+check every 15 minutes when a network is available. Android can defer jobs. Each check
+verifies the saved account and considers the five most recent unblocked unread entries.
+The bell inside the app shows the longer unread list.
+
+For lower latency, enable **外观与账号 → 后台实时提醒**. This keeps the existing socket
+alive while chat is hidden and displays a persistent notification with a stop action.
+It costs more battery. If the service is killed, periodic checks remain scheduled and
+the live option is restored at the next verified login. Force-stopping the app interrupts
+delivery. The service declares a special-use foreground service subtype for distribution
+review. FCM, socket events and periodic checks share a per-account deduplication list.
+Logout cancels the local job, service and alerts and attempts server token removal.
+
 ## Authentication
 
-There's no separate account system — login happens inside an in-app WebView against Bangumi
-itself (`bgm.tv`), and posting reuses that browser session (cookies + `formhash`). A second,
-one-time login via [rymk-auth](https://auth.ry.mk) obtains a backend JWT, needed for reactions,
-edit/delete, read state, uploads, and push registration. See §3 of the spec for details.
+Reading is public. Sign-in requires both a Bangumi browser session and a backend
+JWT from [rymk-auth](https://auth.ry.mk). The composer unlocks only after the
+Bangumi homepage and the backend identity check agree on the same positive UID.
+Cancelling authorization returns to guest mode. A network error preserves the
+saved credential for retry without granting access.
+
+The first frame does not wait for login or message history. Returning users are
+verified in the background. Posts run on the Bangumi origin with the current
+formhash. If the receipt is missing, the app keeps the draft and checks recent
+messages for a matching sender, body, timestamp and ID. A match can be opened
+for review. Retrying the last unconfirmed post requires explicit confirmation,
+including after a restart. Offline drafts are never sent automatically.
+
+## Reconnection and history
+
+The socket follows Android's default network and checks for a heartbeat reply.
+Background listening and live mentions keep it active when the chat is hidden.
+The header distinguishes offline, reconnecting and history sync failures.
+
+Room catch-up starts at the last completed REST sync. Message IDs are sparse,
+so recovery fetches up to five forward pages until they overlap the recent
+timeline. A failed request keeps the cache and retries with backoff. After five
+successful pages without overlap, the app switches to the recent timeline,
+preserves newer live arrivals and loads older messages on demand.
 
 ## Architecture
 

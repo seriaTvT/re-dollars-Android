@@ -4,8 +4,10 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [MessageEntity::class], version = 3, exportSchema = false)
+@Database(entities = [MessageEntity::class], version = 4, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
 
@@ -19,7 +21,11 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "redollars.db",
-                ).fallbackToDestructiveMigration(true).build().also { INSTANCE = it }
+                ).addMigrations(object : Migration(3, 4) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE messages ADD COLUMN previewsJson TEXT")
+                    }
+                }).fallbackToDestructiveMigration(true).build().also { INSTANCE = it }
             }
     }
 }

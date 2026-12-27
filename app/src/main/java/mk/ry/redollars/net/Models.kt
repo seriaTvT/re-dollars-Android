@@ -56,7 +56,7 @@ val AppJson: Json = Json {
 
 /**
  * A single chat message (subset of the backend EnrichedMessage currently used by the app).
- * Unknown fields (image_meta, link_previews...) are ignored.
+ * Unknown fields (image_meta...) are ignored.
  */
 @Serializable
 data class MessageDto(
@@ -74,6 +74,13 @@ data class MessageDto(
     val replyToId: Long? = null,
     @SerialName("reply_details") val replyDetails: ReplyDetails? = null,
     val reactions: List<ReactionDto> = emptyList(),
+    @SerialName("link_previews") val linkPreviews: Map<String, LinkPreview> = emptyMap(),
+)
+
+@Serializable
+data class LinkPreview(
+    val title: String = "",
+    val description: String = "",
 )
 
 /** One user's emoji reaction. `emoji` is unicode or a smiley code like `(bgm67)`. */
@@ -96,6 +103,7 @@ data class ReplyDetails(
     val avatar: String = "",
     val content: String = "",
     val firstImage: String? = null,
+    val firstImageMasked: Boolean = false,
 )
 
 @Serializable
@@ -153,7 +161,7 @@ data class NotificationRestDto(
         type = type,
         timestamp = timestamp,
         messageId = messageId,
-        uid = message?.uid?.toLongOrNull() ?: 0,
+        uid = message?.uid ?: 0,
         nickname = message?.nickname ?: "",
         avatar = message?.avatar ?: "",
         content = message?.content ?: "",
@@ -162,8 +170,7 @@ data class NotificationRestDto(
 
 @Serializable
 data class NotificationMessageDto(
-    val id: String = "",
-    val uid: String = "",
+    @Serializable(with = FlexLongSerializer::class) val uid: Long = 0,
     val nickname: String = "",
     val avatar: String = "",
     val content: String = "",

@@ -16,6 +16,26 @@ class RestApi(private val client: OkHttpClient) {
 
     private val jsonMedia = "application/json".toMediaType()
 
+    private suspend fun historyJson(path: String): String? = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url("${Config.BACKEND_API_URL}/messages/$path")
+            .header("User-Agent", Config.USER_AGENT).build()
+        client.newCall(request).execute().use { result ->
+            if (result.code == 404) return@withContext null
+            if (!result.isSuccessful) throw java.io.IOException("History HTTP ${result.code}")
+            result.body.string()
+        }
+    }
+
+    suspend fun context(id: Long): HistoryPage? {
+        val json = historyJson("context/$id?before=35&after=35&extended=1") ?: return null
+        return AppJson.decodeFromString<HistoryPage>(json).takeIf { page -> page.messages.any { it.id == id } }
+    }
+
+    suspend fun firstOn(date: java.time.LocalDate): Long? {
+        val json = historyJson("by-date?date=$date&first_id_only=1") ?: return null
+        return AppJson.parseToJsonElement(json).jsonObject["id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 }
+    }
+
     /** GET /api/v1/messages?limit=  -> ascending list of recent messages. */
     suspend fun fetchRecent(limit: Int = 40): List<MessageDto> = withContext(Dispatchers.IO) {
         val req = Request.Builder()
@@ -39,8 +59,8 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
-            runCatching { AppJson.decodeFromString<List<MessageDto>>(body) }.getOrDefault(emptyList())
+            if (!res.isSuccessful) throw java.io.IOException("History HTTP ${res.code}")
+            AppJson.decodeFromString<List<MessageDto>>(body)
         }
     }
 
@@ -63,7 +83,7 @@ class RestApi(private val client: OkHttpClient) {
     }
 
     /** GET /api/v1/auth/me — validate a backend Bearer token, returning its user. */
-    suspend fun authMe(token: String): AuthUserDto? = withContext(Dispatchers.IO) {
+    suspend fun authMe(token: String, expectedUid: Long): AuthCheck = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("${Config.BACKEND_API_URL}/auth/me")
             .header("User-Agent", Config.USER_AGENT)
@@ -72,9 +92,7 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext null
-            runCatching { AppJson.decodeFromString<AuthMeResponse>(body) }.getOrNull()
-                ?.takeIf { it.status }?.user
+            return@withContext checkIdentity(res.code, body, expectedUid)
         }
     }
 
@@ -288,7 +306,9 @@ class RestApi(private val client: OkHttpClient) {
             .header("User-Agent", Config.USER_AGENT)
             .post(payload.toRequestBody(jsonMedia))
             .build()
-        client.newCall(req).execute().use { res ->
+        val call = client.newCall(req)
+        call.timeout().timeout(2, java.util.concurrent.TimeUnit.SECONDS)
+        call.execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<ConfirmResponse>(body) }.getOrNull()
@@ -323,6 +343,13 @@ class RestApi(private val client: OkHttpClient) {
     }
 
     /** POST /api/v1/push/register {token, platform} — bind our FCM token to this account. */
+    suspend fun unregisterPush(token: String): Boolean = withContext(Dispatchers.IO) {
+        val payload = JsonObject(mapOf("token" to kotlinx.serialization.json.JsonPrimitive(token)))
+        val req = Request.Builder().url("${Config.BACKEND_API_URL}/push/unregister")
+            .post(payload.toString().toRequestBody(jsonMedia)).build()
+        client.newCall(req).execute().use { it.isSuccessful }
+    }
+
     suspend fun registerPush(fcmToken: String, authToken: String): Boolean = withContext(Dispatchers.IO) {
         val payload = AppJson.encodeToString(
             PushRegisterRequest.serializer(),

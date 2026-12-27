@@ -12,7 +12,7 @@ plugins {
 
 // FCM needs the Firebase config the user downloads from the console; keep the
 // build green until app/google-services.json exists.
-if (file("google-services.json").exists()) {
+if (file("google-services.json").exists() && !providers.gradleProperty("isolatedTest").isPresent) {
     apply(plugin = "com.google.gms.google-services")
 }
 
@@ -24,8 +24,8 @@ android {
         applicationId = "mk.ry.redollars"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     signingConfigs {
@@ -45,6 +45,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("isolatedTest").isPresent) applicationIdSuffix = ".sandbox"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -69,6 +72,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.19.0")
     // Document-start JS injection (WebViewCompat.addDocumentStartJavaScript): installs
     // the window.opener shim that captures the rymk-auth JWT postMessage before the

@@ -2,6 +2,8 @@ package mk.ry.redollars.net
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -13,7 +15,6 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -25,6 +26,7 @@ data class WsUser(val id: Long, val name: String, val avatar: String?)
 
 /** Events surfaced to the repository. */
 sealed interface WsEvent {
+    data class Listen(val frame: JsonObject) : WsEvent
     data class Status(val connected: Boolean) : WsEvent
     data class OnlineCount(val count: Int) : WsEvent
     data class NewMessages(val messages: List<MessageDto>) : WsEvent
@@ -47,22 +49,28 @@ sealed interface WsEvent {
  * Gap recovery lives in the repository, driven by the Status(true) transition.
  */
 class DollarsWs(
-    private val client: OkHttpClient,
+    private val client: WebSocket.Factory,
     private val scope: CoroutineScope,
     private val onEvent: (WsEvent) -> Unit,
 ) {
-    private var currentSocket: WebSocket? = null
+    private val countdown = MutableStateFlow(0)
+    val retrySeconds = countdown.asStateFlow()
+    @Volatile private var currentSocket: WebSocket? = null
     private var heartbeat: Job? = null
     private var reconnectJob: Job? = null
     private var uid: Long = 0
     private var joinName: String? = null
     private var joinAvatar: String? = null
+    private var visible = true
     private var active = true
-    private var intentionallyClosed = false
+    private var intentionallyClosed = true
+    private var available = true
+    @Volatile private var waitingForPong = false
     private var attempt = 0
 
     /** [name]/[avatar] enable presence sharing (`join`): the server then attributes our
      *  typing/presence frames. Without them we stay an identified-but-anonymous reader. */
+    @Synchronized
     fun connect(uid: Long, name: String? = null, avatar: String? = null) {
         this.uid = uid
         this.joinName = name
@@ -76,6 +84,10 @@ class DollarsWs(
     /** Broadcast our typing state (server attaches the joined user identity). */
     fun sendTyping(typing: Boolean) {
         currentSocket?.send("""{"type":"${if (typing) "typing_start" else "typing_stop"}"}""")
+    }
+
+    fun listen(join: Boolean) {
+        currentSocket?.send(if (join) """{"type":"listen_join"}""" else """{"type":"listen_leave"}""")
     }
 
     /** Presence subscriptions (presenceHandlers.ts): the server pushes presence_update
@@ -95,10 +107,15 @@ class DollarsWs(
         uids.joinToString(",", "[", "]") { "\"$it\"" }
 
     /** Foreground/background toggle: pause heartbeat when hidden, resume/reconnect when shown. */
-    fun setActive(active: Boolean) {
+    @Synchronized
+    fun setActive(visible: Boolean, listening: Boolean = false) {
+        if (this.visible != visible) {
+            this.visible = visible
+            currentSocket?.send("""{"type":"presence","open":$visible}""")
+        }
+        val active = visible || listening
         if (this.active == active) return
         this.active = active
-        currentSocket?.send("""{"type":"presence","open":$active}""")
         if (active) {
             if (currentSocket == null && !intentionallyClosed) open() else startHeartbeat()
         } else {
@@ -107,6 +124,7 @@ class DollarsWs(
         }
     }
 
+    @Synchronized
     fun close() {
         intentionallyClosed = true
         reconnectJob?.cancel(); reconnectJob = null
@@ -115,7 +133,37 @@ class DollarsWs(
         currentSocket = null
     }
 
+    @Synchronized
+    fun retryNow() {
+        if (!active || intentionallyClosed || currentSocket != null) return
+        reconnectJob?.cancel()
+        open()
+    }
+
+    @Synchronized
+    fun networkChanged(online: Boolean, replaced: Boolean = false) {
+        if (available == online && !replaced) return
+        available = online
+        reconnectJob?.cancel()
+        countdown.value = 0
+        stopHeartbeat()
+        val old = currentSocket
+        currentSocket = null
+        old?.cancel()
+        if (online && active && !intentionallyClosed) {
+            attempt = 0
+            open()
+        } else onEvent(WsEvent.Status(false))
+    }
+
     private fun open() {
+        if (!available) return
+        stopHeartbeat()
+        countdown.value = 0
+        val previous = currentSocket
+        currentSocket = null
+        previous?.close(1000, "replace")
+        onEvent(WsEvent.Status(false))
         val req = Request.Builder()
             .url(Config.WEBSOCKET_URL)
             .header("User-Agent", Config.USER_AGENT)
@@ -125,23 +173,42 @@ class DollarsWs(
     }
 
     private fun scheduleReconnect() {
-        if (intentionallyClosed || !active) return
+        if (intentionallyClosed || !active || !available) return
         reconnectJob?.cancel()
         attempt++
         val backoff = (1000L shl attempt.coerceAtMost(5)).coerceAtMost(30_000L) // 2s,4s,…,30s cap
         reconnectJob = scope.launch {
             onEvent(WsEvent.Log("WS reconnect in ${backoff}ms (attempt $attempt)"))
-            delay(backoff + Random.nextLong(0, 400))
-            if (!intentionallyClosed && active) open()
+            delay(Random.nextLong(0, 400))
+            for (remaining in (backoff / 1000).toInt() downTo 1) {
+                synchronized(this@DollarsWs) {
+                    if (!isActive) return@launch
+                    countdown.value = remaining
+                }
+                delay(1000)
+            }
+            synchronized(this@DollarsWs) {
+                if (isActive && !intentionallyClosed && active && currentSocket == null) open()
+            }
         }
     }
 
     private fun startHeartbeat() {
         heartbeat?.cancel()
+        val socket = currentSocket ?: return
+        waitingForPong = false
         heartbeat = scope.launch {
             while (isActive) {
                 delay(Config.HEARTBEAT_INTERVAL_MS)
-                currentSocket?.send("""{"type":"ping"}""")
+                synchronized(this@DollarsWs) {
+                    if (!isActive || socket !== currentSocket) return@launch
+                    if (waitingForPong) {
+                        socket.cancel()
+                        return@launch
+                    }
+                    waitingForPong = true
+                    if (!socket.send("""{"type":"ping"}""")) socket.cancel()
+                }
             }
         }
     }
@@ -158,10 +225,9 @@ class DollarsWs(
     }
 
     private val listener = object : WebSocketListener() {
-        override fun onOpen(webSocket: WebSocket, response: Response) {
+        override fun onOpen(webSocket: WebSocket, response: Response): Unit = synchronized(this@DollarsWs) {
             if (webSocket !== currentSocket) return
             attempt = 0
-            onEvent(WsEvent.Status(true))
             onEvent(WsEvent.Log("WS open -> identify uid=$uid join=${joinName != null}"))
             webSocket.send("""{"type":"identify","uid":"$uid"}""")
             joinName?.let { name ->
@@ -172,8 +238,9 @@ class DollarsWs(
                 }
                 webSocket.send("""{"type":"join","user":$user}""")
             }
-            webSocket.send("""{"type":"presence","open":$active}""")
+            webSocket.send("""{"type":"presence","open":$visible}""")
             if (active) startHeartbeat()
+            onEvent(WsEvent.Status(true))
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -185,6 +252,7 @@ class DollarsWs(
             }
 
             when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                "listen_state", "listen_listeners" -> onEvent(WsEvent.Listen(obj))
                 "online_count_update" ->
                     obj["count"]?.let { onEvent(WsEvent.OnlineCount(it.jsonPrimitive.int)) }
 
@@ -263,12 +331,16 @@ class DollarsWs(
                         ?.let { onEvent(WsEvent.Presence(listOf(it))) }
                 }
 
-                "pong" -> { /* heartbeat ack */ }
+                "pong" -> waitingForPong = false
                 else -> { /* unhandled frame types */ }
             }
         }
 
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String): Unit = synchronized(this@DollarsWs) {
             if (webSocket !== currentSocket) return
             stopHeartbeat()
             currentSocket = null
@@ -277,7 +349,7 @@ class DollarsWs(
             scheduleReconnect()
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?): Unit = synchronized(this@DollarsWs) {
             if (webSocket !== currentSocket) return
             stopHeartbeat()
             currentSocket = null

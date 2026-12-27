@@ -1,7 +1,10 @@
 package mk.ry.redollars.ui.chat
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -35,10 +38,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import mk.ry.redollars.ui.render.SmileyImage
 import coil3.compose.AsyncImage
 import mk.ry.redollars.ui.render.Smilies
 
@@ -64,33 +69,83 @@ fun SmileyPicker(
     modifier: Modifier = Modifier,
     columns: GridCells = GridCells.Fixed(7),
     gridHeight: Dp = 216.dp,
+    uid: Long? = null,
     groups: List<Smilies.Group> = Smilies.pickerGroups,
     favorites: List<String>? = null,
     onPickSticker: (String) -> Unit = {},
     onUploadFavorite: () -> Unit = {},
     onRemoveFavorite: (String) -> Unit = {},
 ) {
-    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE) }
+    val tabKey = if (favorites == null) "reaction_tab" else "composer_tab"
+    var tabIndex by rememberSaveable(tabKey) { mutableIntStateOf(prefs.getInt(tabKey, 0)) }
+    fun selectTab(index: Int) {
+        tabIndex = index
+        prefs.edit().putInt(tabKey, index).apply()
+    }
+    val historyKey = "recent_smiles_$uid"
+    var recent by remember(uid) {
+        mutableStateOf(prefs.getString(historyKey, null).orEmpty().split(' ')
+            .filter { Smilies.urlFor(it) != null }.distinct().take(32))
+    }
+    var preview by remember { mutableStateOf<String?>(null) }
+    fun pick(code: String) {
+        if (uid != null) {
+            recent = recentCodes(recent, code)
+            prefs.edit().putString(historyKey, recent.joinToString(" ")).apply()
+        }
+        onPick(code)
+    }
+    preview?.let { code ->
+        AlertDialog(
+            onDismissRequest = { preview = null },
+            text = {
+                SmileyImage(
+                    model = Smilies.urlFor(code), contentDescription = code,
+                    modifier = Modifier.fillMaxWidth().height(144.dp).padding(12.dp),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { preview = null; pick(code) }) {
+                    Text(if (uid == null) "回应" else "插入表情")
+                }
+            },
+            dismissButton = { TextButton(onClick = { preview = null }) { Text("取消") } },
+        )
+    }
     val favTabIndex = groups.size
     val maxTab = if (favorites != null) favTabIndex else favTabIndex - 1
-    if (tabIndex > maxTab) tabIndex = 0
+    if (tabIndex > maxTab || (tabIndex < 0 && (uid == null || recent.isEmpty()))) tabIndex = 0
     val cs = MaterialTheme.colorScheme
 
     Column(modifier.padding(horizontal = 6.dp)) {
-        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
+            if (uid != null && recent.isNotEmpty()) {
+                Box(
+                    Modifier.padding(end = 4.dp).height(38.dp).clip(RoundedCornerShape(16.dp))
+                        .background(if (tabIndex == -1) cs.primaryContainer else cs.surfaceContainerHigh)
+                        .clickable { selectTab(-1) }.padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("最近", style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (tabIndex == -1) cs.onPrimaryContainer else cs.onSurfaceVariant)
+                }
+            }
             groups.forEachIndexed { i, g ->
                 val selected = i == tabIndex
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .padding(end = 4.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(if (selected) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .clickable { tabIndex = i }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .clickable { selectTab(i) }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        AsyncImage(
+                        SmileyImage(
                             model = remember(g.iconCode) { Smilies.urlFor(g.iconCode) },
                             contentDescription = g.name,
                             modifier = Modifier.size(20.dp),
@@ -111,14 +166,14 @@ fun SmileyPicker(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(if (selected) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .clickable { tabIndex = favTabIndex }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .clickable { selectTab(favTabIndex) }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
                 ) {
                     Icon(
                         Icons.Filled.Star,
-                        contentDescription = "Saved stickers",
+                        contentDescription = "收藏贴纸",
                         tint = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
                     )
@@ -129,9 +184,10 @@ fun SmileyPicker(
         if (favorites != null && tabIndex == favTabIndex) {
             FavoritesGrid(favorites, gridHeight, onPickSticker, onUploadFavorite, onRemoveFavorite)
         } else {
-            val group = groups[tabIndex.coerceIn(0, favTabIndex - 1)]
+            val group = if (tabIndex == -1) Smilies.Group("最近", recent, "")
+                else groups[tabIndex.coerceIn(0, favTabIndex - 1)]
             if (group.isLarge) {
-                LargeSmileyGrid(group, gridHeight, onPick)
+                LargeSmileyGrid(group, gridHeight, ::pick) { preview = it }
             } else {
                 LazyVerticalGrid(
                     columns = columns,
@@ -142,11 +198,11 @@ fun SmileyPicker(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(36.dp)
+                                .height(if (favorites == null) 36.dp else 44.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { onPick(code) },
+                                .combinedClickable(onClick = { pick(code) }, onLongClick = { preview = code }),
                         ) {
-                            AsyncImage(
+                            SmileyImage(
                                 model = remember(code) { Smilies.urlFor(code) },
                                 contentDescription = code,
                                 modifier = Modifier.size(26.dp),
@@ -162,7 +218,9 @@ fun SmileyPicker(
 /** Large animated stickers (Musume/Blake) shown in bigger tiles under section headers
  *  (SmileyPanel.tsx large-smiley-mode); tapping inserts the sticker's code. */
 @Composable
-private fun LargeSmileyGrid(group: Smilies.Group, gridHeight: Dp, onPick: (String) -> Unit) {
+private fun LargeSmileyGrid(
+    group: Smilies.Group, gridHeight: Dp, onPick: (String) -> Unit, onPreview: (String) -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 56.dp),
@@ -183,10 +241,10 @@ private fun LargeSmileyGrid(group: Smilies.Group, gridHeight: Dp, onPick: (Strin
                     modifier = Modifier
                         .padding(3.dp)
                         .aspectRatio(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onPick(code) },
+                        .clip(RoundedCornerShape(16.dp))
+                        .combinedClickable(onClick = { onPick(code) }, onLongClick = { onPreview(code) }),
                 ) {
-                    AsyncImage(
+                    SmileyImage(
                         model = remember(code) { Smilies.urlFor(code) },
                         contentDescription = code,
                         modifier = Modifier.size(46.dp),
@@ -212,17 +270,17 @@ private fun FavoritesGrid(
     confirmRemove?.let { url ->
         AlertDialog(
             onDismissRequest = { confirmRemove = null },
-            title = { Text("Remove sticker?") },
+            title = { Text("从收藏中移除这张贴纸？") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirmRemove = null
                         onRemove(url)
                     },
-                ) { Text("Remove", color = cs.error) }
+                ) { Text("移除", color = cs.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmRemove = null }) { Text("Cancel") }
+                TextButton(onClick = { confirmRemove = null }) { Text("取消") }
             },
         )
     }
@@ -243,7 +301,7 @@ private fun FavoritesGrid(
             ) {
                 Icon(
                     Icons.Filled.Add,
-                    contentDescription = "Upload sticker",
+                    contentDescription = "上传贴纸",
                     tint = cs.onSurfaceVariant,
                 )
             }

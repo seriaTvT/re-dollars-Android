@@ -5,15 +5,15 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -59,19 +59,18 @@ private const val IGNORE_JS = """
  * land at document-start; the getter (not a bare assignment) also survives the
  * `window.opener = null` a security-minded page may run first. window.name is set to the
  * popup name the web flow uses, and the shim carries no-op close/focus in case the page
- * calls them. It reports back via AndroidAuth.log so the debug log shows it ran.
+ * calls them.
  */
 private const val OPENER_SHIM_JS = """
 (function(){
   try { if (window.name !== 'rymk-auth') window.name = 'rymk-auth'; } catch (e) {}
   if (window.__rdAuthHook) return;
   window.__rdAuthHook = true;
-  function jlog(m){ try { if (window.AndroidAuth && AndroidAuth.log) AndroidAuth.log(String(m)); } catch (e) {} }
   function forward(data){
     try {
       var s = (typeof data === 'string') ? data : JSON.stringify(data);
-      if (window.AndroidAuth && AndroidAuth.deliver) AndroidAuth.deliver(s);
-    } catch (e) { jlog('forward error: ' + e); }
+      if (window.AndroidAuth && AndroidAuth.postMessage) AndroidAuth.postMessage(s);
+    } catch (e) {  }
   }
   var shim = {
     postMessage: function(data, targetOrigin){ forward(data); },
@@ -84,9 +83,8 @@ private const val OPENER_SHIM_JS = """
       set: function(){}
     });
   } catch (e) {
-    try { window.opener = shim; } catch (e2) { jlog('opener install failed: ' + e2); }
+    try { window.opener = shim; } catch (e2) {  }
   }
-  jlog('opener shim installed @ ' + location.href);
 })();
 """
 
@@ -99,7 +97,7 @@ private const val AUTH_ORIGIN = "https://auth.ry.mk"
 private val ALLOWED_NAV_HOSTS = setOf("bgm.tv", "bangumi.tv", "chii.in", "auth.ry.mk")
 
 private fun isAllowedNavigation(uri: Uri): Boolean {
-    if (uri.scheme != "http" && uri.scheme != "https") return false
+    if (uri.scheme != "https" || uri.port !in listOf(-1, 443)) return false
     val host = uri.host?.lowercase() ?: return false
     return host in ALLOWED_NAV_HOSTS || ALLOWED_NAV_HOSTS.any { host.endsWith(".$it") }
 }
@@ -142,165 +140,143 @@ private fun parseAuthMessage(raw: String): AuthMessage? {
     )
 }
 
-/** Bridge so the in-page fetch() can report its async result back to Kotlin. */
-private class PostBridge(private val cb: (String) -> Unit) {
-    @JavascriptInterface
-    fun deliver(json: String) = cb(json)
-}
-
-/** Bridge for the rymk-auth flow. [onMessage] receives the postMessage payload from the
- *  opener shim; [onDiag] surfaces the shim's own trace into the debug log. Both fire on a
- *  JS/binder thread, so the ViewModel marshals onto Main before touching state. */
-private class AuthBridge(
-    private val onMessage: (String) -> Unit,
-    private val onDiag: (String) -> Unit,
-) {
-    @JavascriptInterface
-    fun deliver(json: String) = onMessage(json)
-
-    @JavascriptInterface
-    fun log(msg: String) = onDiag(msg)
-}
-
-/**
- * Single persistent Bangumi WebView. Full-screen while [visible] (login / rymk-auth);
- * otherwise kept alive off-screen so messages can be POSTed *same-origin* from the real
- * logged-in session (see MainActivity.buildPostJs). This mirrors the userscript, whose
- * fetch to `/dollars?ajax=1` succeeds precisely because it runs on the Bangumi origin.
- */
-@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+/** Each navigation phase gets its own WebView. Only interactive pages are attached. */
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BangumiWebView(
     visible: Boolean,
-    onCreated: (WebView) -> Unit,
+    startUrl: String,
+    onGuest: () -> Unit,
+    onError: () -> Unit,
+    onBrowserChanged: (WebView?) -> Unit,
     onResult: (SessionInfo) -> Unit,
     onLog: (String) -> Unit,
     onPostResult: (String) -> Unit,
-    onAuthToken: (String, String?) -> Unit = { _, _ -> },
+    onAuthToken: (String?, String?) -> Unit = { _, _ -> },
     onIgnoreList: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    AndroidView(
-        modifier = if (visible) modifier.fillMaxSize() else modifier.size(1.dp),
-        factory = { ctx ->
-            WebView(ctx).apply {
-                onCreated(this)
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cm.setAcceptThirdPartyCookies(this, true)
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                addJavascriptInterface(PostBridge(onPostResult), "AndroidPost")
-                addJavascriptInterface(
-                    AuthBridge(
-                        onMessage = { raw ->
-                            onLog("rymk-auth payload: ${raw.take(120)}")
-                            when (val msg = parseAuthMessage(raw)) {
-                                null -> {}
-                                else -> if (msg.ok && !msg.token.isNullOrBlank()) {
-                                    onLog("rymk-auth: JWT received")
-                                    onAuthToken(msg.token, msg.state)
-                                } else {
-                                    onLog("rymk-auth: login reported failure (ok=${msg.ok})")
-                                }
-                            }
-                        },
-                        onDiag = { m -> onLog("rymk-auth js: $m") },
-                    ),
-                    "AndroidAuth",
-                )
-
-                // Preferred: inject the opener shim at document-start, scoped to
-                // auth.ry.mk, so it is in place before the callback page's own script
-                // reads window.opener. Without this the postMessage silently no-ops.
-                // onPageStarted/onPageFinished re-inject as a backstop (guarded).
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    runCatching {
-                        WebViewCompat.addDocumentStartJavaScript(this, OPENER_SHIM_JS, setOf(AUTH_ORIGIN))
-                    }
-                        .onSuccess { onLog("rymk-auth: document-start shim registered") }
-                        .onFailure { onLog("rymk-auth: document-start registration failed (${it.message}); using onPage fallback") }
-                } else {
-                    onLog("rymk-auth: DOCUMENT_START_SCRIPT unsupported; using onPage fallback")
-                }
-
-                webViewClient = object : WebViewClient() {
-                    private var done = false
-
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView,
-                        request: WebResourceRequest,
-                    ): Boolean {
-                        val uri = request.url
-                        if (isAllowedNavigation(uri)) return false
-                        // Foreign http(s) links open in the browser; other schemes
-                        // (intent:, tel:, custom app links) are dropped outright.
-                        if (uri.scheme == "http" || uri.scheme == "https") {
-                            runCatching {
-                                view.context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            }
-                        }
-                        return true
-                    }
-
-                    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                        // A fresh login always (re)starts at the Bangumi login page — logout
-                        // navigates this persistent WebView there. Reset the one-shot session
-                        // probe so a re-login is detected again; without this, `done` stays
-                        // latched from the first login and onPageFinished skips the re-login
-                        // (the WebView is no longer recreated between logins).
-                        if (url != null && url.startsWith("${Config.BGM_HOST}/login")) done = false
-                        // Trace the OAuth redirect chain so a stall (bgm.tv second login,
-                        // Cloudflare interstitial, unexpected page) is visible in the log.
-                        if (url != null && (url.startsWith(AUTH_ORIGIN) || url.contains("/oauth/"))) {
-                            onLog("rymk-auth nav: ${url.take(100)}")
-                        }
-                        // Backstop for WebView builds without DOCUMENT_START_SCRIPT: plant
-                        // the opener shim as early as we can on auth.ry.mk pages. The
-                        // __rdAuthHook guard makes a double install a no-op.
-                        if (url != null && url.startsWith(AUTH_ORIGIN)) {
-                            view.evaluateJavascript(OPENER_SHIM_JS, null)
-                        }
-                    }
-
-                    override fun onPageFinished(view: WebView, url: String?) {
-                        // Last-chance shim install for auth.ry.mk pages that postMessage
-                        // late (on load rather than during parse). Runs before the done
-                        // gate so it isn't skipped once the session is already captured.
-                        if (url != null && url.startsWith(AUTH_ORIGIN)) {
-                            view.evaluateJavascript(OPENER_SHIM_JS, null)
-                        }
-                        // Harvest the site ignore list from any logged-in Bangumi page
-                        // (also after `done`: the post-auth reload to /dollars lands here).
-                        if (url != null && url.startsWith(Config.BGM_HOST) && !url.contains("/oauth/")) {
-                            view.evaluateJavascript(IGNORE_JS) { raw ->
-                                parseIgnoreList(raw)?.let(onIgnoreList)
-                            }
-                        }
-                        if (done) return
-                        // Skip the OAuth redirect chain: auth.ry.mk and bgm.tv/oauth/*
-                        // are logged-in Bangumi pages that still expose CHOBITS_UID, so
-                        // probing them here would mis-fire onLoggedIn and restart the
-                        // token exchange. The JWT arrives via the opener shim, not this
-                        // probe, so nothing is lost by ignoring these pages.
-                        if (url != null && (url.startsWith(AUTH_ORIGIN) || url.contains("/oauth/"))) return
-                        view.evaluateJavascript(EXTRACT_JS) { raw ->
-                            val parsed = parseSession(raw) ?: return@evaluateJavascript
-                            // uid present => logged in. formhash is optional (posting
-                            // doesn't need it), so we complete as soon as we know the uid.
-                            val uid = parsed.uid ?: return@evaluateJavascript
-                            done = true
-                            CookieManager.getInstance().flush()
-                            val fhNote = parsed.formhash?.let { ", formhash=${it.take(8)}…" } ?: ""
-                            onLog("Logged in: uid=$uid$fhNote")
-                            onResult(SessionInfo(uid, parsed.name ?: uid.toString(), parsed.formhash ?: ""))
-                        }
+    // Background probes and posts must never attach a browser surface to the chat.
+    // MainActivity keys this instance by navigation attempt. After interactive login
+    // the same verified document stays alive detached for same-origin fetch().
+    val ctx = LocalContext.current
+    val supported = remember { WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) }
+    val browser = remember {
+        WebView(ctx).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            val authorizing = startUrl.startsWith("$AUTH_ORIGIN/")
+            if (!supported) return@apply
+            if (authorizing) {
+                WebViewCompat.addWebMessageListener(this, "AndroidAuth", setOf(AUTH_ORIGIN)) {
+                    _, message, _, mainFrame, _ ->
+                    if (mainFrame) {
+                        val msg = runCatching { parseAuthMessage(message.data.orEmpty()) }.getOrNull()
+                        if (msg != null) onAuthToken(msg.token.takeIf { msg.ok }, msg.state)
                     }
                 }
-                loadUrl("${Config.BGM_HOST}/login")
+            } else {
+                WebViewCompat.addWebMessageListener(this, "AndroidPost", setOf(Config.BGM_HOST)) {
+                    _, message, _, mainFrame, _ ->
+                    if (mainFrame) message.data?.let(onPostResult)
+                }
             }
-        },
-    )
+
+            // Preferred: inject the opener shim at document-start, scoped to
+            // auth.ry.mk, so it is in place before the callback page's own script
+            // reads window.opener. Without this the postMessage silently no-ops.
+            // onPageStarted/onPageFinished re-inject as a backstop (guarded).
+            if (authorizing && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(this, OPENER_SHIM_JS, setOf(AUTH_ORIGIN))
+                }
+                    .onSuccess { onLog("rymk-auth: document-start shim registered") }
+                    .onFailure { onLog("rymk-auth: document-start registration failed (${it.message}); using onPage fallback") }
+            } else if (authorizing) {
+                onLog("rymk-auth: DOCUMENT_START_SCRIPT unsupported; using onPage fallback")
+            }
+
+            webViewClient = object : WebViewClient() {
+                private var done = false
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    val uri = request.url
+                    if (isAllowedNavigation(uri)) return false
+                    // Foreign http(s) links open in the browser; other schemes
+                    // (intent:, tel:, custom app links) are dropped outright.
+                    if (uri.scheme == "http" || uri.scheme == "https") {
+                        runCatching {
+                            view.context.startActivity(
+                                Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    // Backstop for WebView builds without DOCUMENT_START_SCRIPT: plant
+                    // the opener shim as early as we can on auth.ry.mk pages. The
+                    // __rdAuthHook guard makes a double install a no-op.
+                    if (authorizing && url != null && url.startsWith("$AUTH_ORIGIN/")) {
+                        view.evaluateJavascript(OPENER_SHIM_JS, null)
+                    }
+                }
+
+                override fun onPageFinished(view: WebView, url: String?) {
+                    // Last-chance shim install for auth.ry.mk pages that postMessage
+                    // late (on load rather than during parse). Runs before the done
+                    // gate so it isn't skipped once the session is already captured.
+                    if (authorizing && url != null && url.startsWith("$AUTH_ORIGIN/")) {
+                        view.evaluateJavascript(OPENER_SHIM_JS, null)
+                    }
+                    if (done || authorizing || url == null ||
+                        view.url != url || !url.startsWith("${Config.BGM_HOST}/")) return
+                    val path = Uri.parse(url).path
+                    if (path != "/" && path != "/login") return
+                    view.evaluateJavascript(EXTRACT_JS) { raw ->
+                        if (done || view.url != url) return@evaluateJavascript
+                        val parsed = parseSession(raw)
+                        val uid = parsed?.uid
+                        if (uid == null || uid <= 0) {
+                            onGuest()
+                            return@evaluateJavascript
+                        }
+                        if (path != "/") {
+                            view.loadUrl(Config.BGM_HOST)
+                            return@evaluateJavascript
+                        }
+                        val hash = parsed.formhash ?: return@evaluateJavascript onError()
+                        done = true
+                        view.evaluateJavascript(IGNORE_JS) { data ->
+                            parseIgnoreList(data)?.let(onIgnoreList)
+                        }
+                        onResult(SessionInfo(uid, parsed.name ?: uid.toString(), hash))
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest,
+                    error: android.webkit.WebResourceError) {
+                    if (request.isForMainFrame && !done) onError()
+                }
+            }
+        }
+    }
+    DisposableEffect(browser) {
+        onBrowserChanged(browser)
+        if (supported) browser.loadUrl(startUrl) else onError()
+        onDispose {
+            onBrowserChanged(null)
+            browser.stopLoading()
+            browser.destroy()
+        }
+    }
+    if (visible) AndroidView(factory = { browser }, modifier = modifier.fillMaxSize())
 }

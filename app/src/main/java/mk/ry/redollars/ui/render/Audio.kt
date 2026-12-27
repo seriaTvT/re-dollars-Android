@@ -69,6 +69,7 @@ val LocalAudioPlayer = staticCompositionLocalOf<AudioPlayer?> { null }
  */
 @Singleton
 class AudioPlayer @Inject constructor(
+    private val repo: mk.ry.redollars.data.MessageRepository,
     private val http: OkHttpClient,
     @param:ApplicationContext context: Context,
     @param:ApplicationScope private val scope: CoroutineScope,
@@ -95,6 +96,7 @@ class AudioPlayer @Inject constructor(
             return
         }
         stop()
+        repo.listen.setJoined(false)
         _nowPlaying.value = source // reflects "loading" until the clip actually starts
         _loading.value = true
         loadJob = scope.launch {
@@ -316,6 +318,11 @@ class AudioPlayer @Inject constructor(
             p.prepareAsync()
             player = p
         }.onFailure { stop() }
+    }
+
+    fun stopForVideo() {
+        repo.listen.setJoined(false)
+        stop()
     }
 
     fun stop() {

@@ -1,6 +1,7 @@
 package mk.ry.redollars.ui.chat
 
 import android.text.format.DateUtils
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,27 +47,21 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.ui.render.avatarUrl
+import mk.ry.redollars.ui.render.MessagePreview
 
 private const val PAGE = 20
-
-/** BBCode-stripped multi-line preview for result rows. */
-private fun resultPreview(content: String): String = content
-    .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
-    .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
-    .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")
-    .replace(Regex("\\s+"), " ")
-    .trim()
-    .ifEmpty { "…" }
 
 /** Full-text message search over the backend /search endpoint (SearchPanel.tsx). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchSheet(
     search: suspend (String, Int) -> List<MessageDto>,
+    onOpen: (Long) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var results by remember { mutableStateOf<List<MessageDto>>(emptyList()) }
+    var lastQuery by remember { mutableStateOf("") }
     var offset by remember { mutableIntStateOf(0) }
     var exhausted by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
@@ -81,7 +76,9 @@ fun SearchSheet(
             try {
                 val from = if (reset) 0 else offset
                 val page = search(q, from)
-                results = if (reset) page else results + page
+                if (q != query.trim()) return@launch
+                lastQuery = q
+                results = (if (reset) page else results + page).distinctBy { it.id }
                 offset = from + page.size
                 exhausted = page.size < PAGE
                 searched = true
@@ -98,7 +95,13 @@ fun SearchSheet(
         Column(Modifier.fillMaxHeight(0.88f).padding(horizontal = 16.dp)) {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = {
+                    query = it
+                    if (it.trim() != lastQuery) {
+                        results = emptyList()
+                        searched = false
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("搜索聊天记录…") },
                 singleLine = true,
@@ -110,13 +113,13 @@ fun SearchSheet(
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     } else {
                         IconButton(onClick = { runSearch(true) }) {
-                            Icon(Icons.Filled.Search, contentDescription = "Search")
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
                         }
                     }
                 },
             )
             LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                items(results, key = { it.id }) { m -> SearchResultRow(m) }
+                items(results, key = { it.id }) { m -> SearchResultRow(m) { onOpen(m.id) } }
                 if (results.isNotEmpty() && !exhausted) {
                     item(key = "more") {
                         Box(
@@ -149,9 +152,9 @@ fun SearchSheet(
 }
 
 @Composable
-private fun SearchResultRow(m: MessageDto) {
+private fun SearchResultRow(m: MessageDto, onOpen: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(vertical = 8.dp)) {
         AsyncImage(
             model = avatarUrl(m.avatar, 'l'),
             contentDescription = null,
@@ -174,8 +177,8 @@ private fun SearchResultRow(m: MessageDto) {
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
-            Text(
-                text = remember(m.message) { resultPreview(m.message) },
+            MessagePreview(
+                content = m.message,
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,

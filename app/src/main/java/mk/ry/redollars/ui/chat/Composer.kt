@@ -7,7 +7,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -19,6 +18,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.isImeVisible
@@ -43,7 +46,14 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,7 +70,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
@@ -79,64 +88,37 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import mk.ry.redollars.ui.render.LocalAudioPlayer
 import mk.ry.redollars.ui.render.Smilies
 import mk.ry.redollars.ui.render.avatarUrl
+import mk.ry.redollars.ui.render.MessagePreview
 
-/** The web app's emoji-panel glyph (styles/index.css --dollars-icon-emoji): a tray
- *  with a chevron dropping in, Tabler-stroke style. Stroke color is a placeholder —
- *  Icon's tint recolors it. */
-private val EmojiPanelIcon: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
-    ImageVector.Builder(
-        name = "EmojiPanel",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f,
-    ).apply {
-        path(
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 2f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(3f, 9f)
-            arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
-            horizontalLineToRelative(14f)
-            arcToRelative(2f, 2f, 0f, false, true, 2f, 2f)
-            verticalLineToRelative(9f)
-            arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
-            horizontalLineToRelative(-14f)
-            arcToRelative(2f, 2f, 0f, false, true, -2f, -2f)
-            close()
-        }
-        path(
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 2f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(16f, 3f)
-            lineToRelative(-4f, 4f)
-            lineToRelative(-4f, -4f)
+private val EmojiPanelIcon by lazy {
+    ImageVector.Builder("Smile", 24.dp, 24.dp, 24f, 24f).apply {
+        path(stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round) {
+            moveTo(2.5f, 12f)
+            arcToRelative(9.5f, 9.5f, 0f, true, true, 19f, 0f)
+            arcToRelative(9.5f, 9.5f, 0f, true, true, -19f, 0f)
+            moveTo(9f, 9.5f)
+            verticalLineTo(10f)
+            moveTo(15f, 9.5f)
+            verticalLineTo(10f)
+            moveTo(8.5f, 14f)
+            curveTo(10f, 17f, 14f, 17f, 15.5f, 14f)
         }
     }.build()
 }
-
-/** ~50-char BBCode-stripped preview, mirroring the web reply strip. */
-private fun replyPreview(content: String): String = content
-    .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
-    .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
-    .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")
-    .replace(Regex("\\s+"), " ")
-    .trim()
-    .take(50)
-    .ifEmpty { "…" }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatComposer(
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
-    enabled: Boolean,
+    uid: Long?,
+    sending: Boolean,
+    uploading: Boolean,
+    restoring: Boolean,
+    waitingForNetwork: Boolean,
     status: String?,
+    focusRequest: Int,
+    onJumpTo: (Long) -> Unit,
     replyTo: MessageDto?,
     onCancelReply: () -> Unit,
     editing: Boolean,
@@ -159,15 +141,43 @@ fun ChatComposer(
     onSend: (String) -> Unit,
     onLogin: () -> Unit,
 ) {
+    val enabled = uid != null
+    val smileys = remember(value.text) { InlineSmileys(value.text) }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val scroll = rememberScrollState()
+    LaunchedEffect(layout, value.selection, scroll.viewportSize) {
+        val result = layout ?: return@LaunchedEffect
+        val index = smileys.originalToTransformed(value.selection.end)
+        if (index > result.layoutInput.text.length || scroll.viewportSize <= 0) return@LaunchedEffect
+        val cursor = result.getCursorRect(index)
+        if (cursor.top < scroll.value) scroll.scrollTo(cursor.top.toInt())
+        else if (cursor.bottom > scroll.value + scroll.viewportSize)
+            scroll.scrollTo(cursor.bottom.toInt() - scroll.viewportSize)
+    }
+    var formatting by rememberSaveable { mutableStateOf(false) }
     var showSmilies by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val inputFocus = remember { FocusRequester() }
+    LaunchedEffect(focusRequest) {
+        if (focusRequest > 0 && enabled && !restoring && !recordingVoice && !showSmilies) {
+            inputFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
+    val cs = MaterialTheme.colorScheme
     // Keyboard and smiley panel are mutually exclusive: the panel folds away the moment
     // the IME shows (e.g. the user taps the text field). Opening the panel hides the
     // keyboard below, so this effect never fights the toggle.
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val navigation = WindowInsets.navigationBars
+    val screenHeight = LocalConfiguration.current.screenHeightDp
+    var panelHeight by remember(screenHeight) { mutableStateOf(298.dp) }
     val imeVisible = WindowInsets.isImeVisible
     LaunchedEffect(imeVisible) { if (imeVisible) showSmilies = false }
     // A back gesture closes the panel before it can pop the screen.
+    BackHandler(enabled = enabled && formatting && !imeVisible) { formatting = false }
     BackHandler(enabled = showSmilies) { showSmilies = false }
     val micPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -191,8 +201,9 @@ fun ChatComposer(
         ActivityResultContracts.GetContent(),
     ) { uri -> uri?.let(onAttachFile) }
 
-    Surface(tonalElevation = 3.dp) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+    Surface(color = cs.surface) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()
+            .then(if (showSmilies) Modifier else Modifier.imePadding())) {
             if (status != null) {
                 Text(
                     text = status,
@@ -204,21 +215,39 @@ fun ChatComposer(
             if (enabled && mentionCandidates.isNotEmpty()) {
                 MentionSuggestions(mentionCandidates, onPickMention)
             }
-            if (editing) {
+            if (enabled && editing) {
                 EditStrip(onCancelEdit)
-            } else if (replyTo != null) {
-                ReplyStrip(replyTo, onCancelReply)
+            } else if (enabled && replyTo != null) {
+                ReplyStrip(replyTo, { onJumpTo(replyTo.id) }, onCancelReply)
             }
-            if (!enabled) {
+            if (restoring) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 21.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("正在恢复登录…", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                }
+            } else if (waitingForNetwork) {
+                Text("联网后自动恢复登录", Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+            } else if (!enabled) {
                 FilledTonalButton(
                     onClick = onLogin,
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
                 ) {
                     Icon(Icons.Filled.AccountCircle, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Log in to chat")
+                    Text("登录并授权 Bangumi")
                 }
             } else {
+                if (formatting && !recordingVoice) {
+                    FormatBar(onFormat = { tag ->
+                        onValueChange(value.toggleFormat(tag))
+                        inputFocus.requestFocus()
+                        if (!showSmilies) keyboard?.show()
+                    }, onDismiss = { formatting = false })
+                }
+                DraftPreview(smileys.attachments, value, onValueChange)
                 if (voiceDraft != null) {
                     VoiceStrip(voiceDraft, onCancelVoice)
                 }
@@ -229,23 +258,12 @@ fun ChatComposer(
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = {
-                            showSmilies = !showSmilies
-                            if (showSmilies) keyboard?.hide()
-                        }) {
-                            Icon(
-                                EmojiPanelIcon,
-                                contentDescription = "Smilies",
-                                tint = if (showSmilies) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         Box {
                             var showAttach by remember { mutableStateOf(false) }
                             IconButton(onClick = { showAttach = true }) {
                                 Icon(
                                     Icons.Filled.Add,
-                                    contentDescription = "Attach",
+                                    contentDescription = "附件",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -272,6 +290,13 @@ fun ChatComposer(
                                     },
                                 )
                                 DropdownMenuItem(
+                                    text = { Text(if (formatting) "关闭格式栏" else "文字格式") },
+                                    onClick = {
+                                        showAttach = false
+                                        formatting = !formatting
+                                    },
+                                )
+                                if (!editing) DropdownMenuItem(
                                     text = { Text("语音消息") },
                                     onClick = {
                                         showAttach = false
@@ -280,52 +305,85 @@ fun ChatComposer(
                                 )
                             }
                         }
-                        OutlinedTextField(
-                            value = value,
-                            onValueChange = onValueChange,
-                            modifier = Modifier.weight(1f),
-                            placeholder = {
-                                Text(
-                                    when {
-                                        editing -> "Edit message…"
-                                        replyTo != null -> "Reply…"
-                                        else -> "Message…"
-                                    },
+                        Row(
+                            Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).background(cs.surfaceContainerHigh),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicTextField(
+                                value = value,
+                                onValueChange = { onValueChange(smileys.normalize(value, it)) },
+                                visualTransformation = smileys,
+                                onTextLayout = { layout = it },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface),
+                                cursorBrush = SolidColor(cs.primary),
+                                modifier = Modifier.weight(1f).focusRequester(inputFocus)
+                                    .padding(start = 16.dp, top = 11.dp, bottom = 11.dp)
+                                    .heightIn(max = 132.dp).verticalScroll(scroll),
+                                decorationBox = { field ->
+                                    Box {
+                                        if (value.text.isEmpty()) Text(
+                                            when {
+                                                editing -> "编辑消息…"
+                                                replyTo != null -> "回复…"
+                                                else -> "输入消息…"
+                                            }, color = cs.onSurfaceVariant,
+                                        )
+                                        field()
+                                        smileys.Images(layout)
+                                    }
+                                },
+                            )
+                            IconButton(onClick = {
+                                showSmilies = !showSmilies
+                                if (showSmilies) {
+                                    // Reserve the keyboard's last visible height while the IME retracts.
+                                    val height = ime.getBottom(density) - navigation.getBottom(density)
+                                    if (height > 0) panelHeight = with(density) { height.toDp() }
+                                    keyboard?.hide()
+                                } else {
+                                    inputFocus.requestFocus()
+                                    keyboard?.show()
+                                }
+                            }) {
+                                Icon(
+                                    EmojiPanelIcon,
+                                    contentDescription = if (showSmilies) "切换到键盘" else "表情",
+                                    tint = if (showSmilies) cs.primary else cs.onSurfaceVariant,
                                 )
-                            },
-                            maxLines = 5,
-                            shape = RoundedCornerShape(24.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
                         FilledIconButton(
+                            modifier = Modifier.size(46.dp),
                             onClick = {
                                 val trimmed = value.text.trim()
                                 if (trimmed.isNotEmpty() || voiceDraft?.url != null) {
-                                    showSmilies = false
                                     onSend(trimmed)
                                 }
                             },
-                            enabled = value.text.isNotBlank() || voiceDraft?.url != null,
+                            enabled = !sending && !uploading && (voiceDraft == null || voiceDraft.url != null) &&
+                                (value.text.isNotBlank() || voiceDraft?.url != null),
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+                            if (sending || uploading) {
+                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = if (editing) "保存" else "发送")
+                            }
                         }
                     }
                 }
-                AnimatedVisibility(visible = showSmilies) {
+                if (showSmilies) {
                     SmileyPicker(
-                        onPick = { code ->
-                            onInsertSmiley(code)
-                            showSmilies = false // SmileyPanel.tsx closes on select
-                        },
+                        onPick = onInsertSmiley,
+                        uid = uid,
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                         columns = GridCells.Adaptive(minSize = 44.dp),
-                        gridHeight = 240.dp,
+                        // 50 dp tab strip plus the bottom inset inside the panel.
+                        gridHeight = (panelHeight.coerceAtMost((screenHeight * .48f).dp) - 58.dp)
+                            .coerceAtLeast(88.dp),
                         groups = Smilies.composerGroups,
                         favorites = favorites,
-                        onPickSticker = { url ->
-                            onPickSticker(url)
-                            showSmilies = false
-                        },
+                        onPickSticker = onPickSticker,
                         onUploadFavorite = {
                             stickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -364,7 +422,7 @@ private fun RecordingBar(seconds: Int, onCancel: () -> Unit, onStop: () -> Unit)
         IconButton(onClick = onCancel) {
             Icon(
                 Icons.Filled.Close,
-                contentDescription = "Cancel recording",
+                contentDescription = "取消录音",
                 tint = cs.onSurfaceVariant,
             )
         }
@@ -411,7 +469,7 @@ private fun VoiceStrip(draft: VoiceDraft, onCancel: () -> Unit) {
             } else {
                 Icon(
                     Icons.Filled.PlayArrow,
-                    contentDescription = "Play recording",
+                    contentDescription = "播放录音",
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -438,7 +496,7 @@ private fun VoiceStrip(draft: VoiceDraft, onCancel: () -> Unit) {
         IconButton(onClick = onCancel) {
             Icon(
                 Icons.Filled.Close,
-                contentDescription = "Discard recording",
+                contentDescription = "删除录音",
                 tint = cs.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
@@ -510,7 +568,7 @@ private fun EditStrip(onCancel: () -> Unit) {
     ) {
         Row(Modifier.width(3.dp).fillMaxHeight().background(cs.tertiary)) {}
         Text(
-            text = "Editing message",
+            text = "正在编辑消息",
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = cs.tertiary,
@@ -519,7 +577,7 @@ private fun EditStrip(onCancel: () -> Unit) {
         IconButton(onClick = onCancel) {
             Icon(
                 Icons.Filled.Close,
-                contentDescription = "Cancel edit",
+                contentDescription = "取消编辑",
                 tint = cs.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
@@ -528,7 +586,7 @@ private fun EditStrip(onCancel: () -> Unit) {
 }
 
 @Composable
-private fun ReplyStrip(replyTo: MessageDto, onCancel: () -> Unit) {
+private fun ReplyStrip(replyTo: MessageDto, onJump: () -> Unit, onCancel: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Row(
         Modifier
@@ -536,6 +594,7 @@ private fun ReplyStrip(replyTo: MessageDto, onCancel: () -> Unit) {
             .padding(start = 12.dp, end = 4.dp, top = 6.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(cs.surfaceContainerHigh)
+            .clickable(onClickLabel = "查看原消息", onClick = onJump)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -548,15 +607,15 @@ private fun ReplyStrip(replyTo: MessageDto, onCancel: () -> Unit) {
         )
         Column(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 6.dp)) {
             Text(
-                text = "Replying to ${replyTo.nickname}",
+                text = "回复 ${replyTo.nickname}",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = cs.primary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = remember(replyTo.message) { replyPreview(replyTo.message) },
+            MessagePreview(
+                content = replyTo.message,
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
@@ -566,7 +625,7 @@ private fun ReplyStrip(replyTo: MessageDto, onCancel: () -> Unit) {
         IconButton(onClick = onCancel) {
             Icon(
                 Icons.Filled.Close,
-                contentDescription = "Cancel reply",
+                contentDescription = "取消回复",
                 tint = cs.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )

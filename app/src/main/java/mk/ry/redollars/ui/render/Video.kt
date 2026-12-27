@@ -206,7 +206,7 @@ private fun loadVideoMeta(dir: File, url: String): VideoMeta? = runCatching {
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-private fun VideoDialog(url: String, onClose: () -> Unit) {
+internal fun VideoDialog(url: String, onClose: () -> Unit) {
     val ctx = LocalContext.current
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -235,7 +235,9 @@ private fun VideoDialog(url: String, onClose: () -> Unit) {
             }
     }
 
+    val audio = LocalAudioPlayer.current
     DisposableEffect(Unit) {
+        audio?.stopForVideo()
         onDispose { player.release() }
     }
 
