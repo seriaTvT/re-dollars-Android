@@ -67,6 +67,7 @@ import mk.ry.redollars.net.LinkPreview
 
 internal sealed interface Block
 private data class TextBlock(val text: String) : Block
+internal data class MaskedImageBlock(val id: Int, val url: String) : Block
 private data class ImageBlock(val urls: List<String>) : Block
 private data class QuoteBlock(val inner: String) : Block
 private data class CodeBlock(val content: String) : Block
@@ -80,16 +81,31 @@ private val BLOCK_REGEX = Regex(
         "|\\[code\\]([\\s\\S]*?)\\[/code\\]" +                 // 4
         "|\\[video\\]([\\s\\S]+?)\\[/video\\]" +               // 5
         "|\\[audio\\]([\\s\\S]+?)\\[/audio\\]" +               // 6
-        "|\\[file=([^\\]]*)\\]([\\s\\S]+?)\\[/file\\]",        // 7 name, 8 url
+        "|\\[file=([^\\]]*)\\]([\\s\\S]+?)\\[/file\\]" +        // 7 name, 8 url
+        """|\[mask](\d+):img\[/mask]""",
     RegexOption.IGNORE_CASE,
 )
 
 internal class MessageLayout(message: String, revealed: Set<Int>) {
-    val blocks = parseBlocks(message.renderMasks(revealed) { "[mask]$it[/mask]" })
+    val blocks: List<Block>
+    init {
+        val images = mutableMapOf<Int, String>()
+        val safe = message.mapMasks(revealed) { id, hidden ->
+            if (hidden == null || hidden.isEmpty()) return@mapMasks ""
+            val url = maskedPhoto.matchEntire(hidden.trim())?.groupValues?.get(1)?.trim()
+            if (url != null && isHttpUrl(url)) {
+                images[id] = url
+                "[mask]${id}:img[/mask]"
+            } else "[mask]${id}:${maskCover(hidden)}[/mask]"
+        }
+        blocks = parseBlocks(safe, images)
+    }
     val photos = blocks.filterIsInstance<ImageBlock>().flatMap { it.urls }
 }
 
-private fun parseBlocks(message: String): List<Block> {
+private val maskedPhoto = Regex("""\[img]([^\[]+)\[/img]""", RegexOption.IGNORE_CASE)
+
+private fun parseBlocks(message: String, images: Map<Int, String>): List<Block> {
     val out = ArrayList<Block>()
     var cursor = 0
 
@@ -110,6 +126,10 @@ private fun parseBlocks(message: String): List<Block> {
 
         val g = m.groups
         when {
+            g[9] != null -> {
+                val id = g[9]!!.value.toInt()
+                images[id]?.let { out.add(MaskedImageBlock(id, it)) }
+            }
             g[1] != null -> addImage(g[1]!!.value, betweenBlank)
             // Reply quotes are empty inline (content lives in reply_details, rendered
             // as a ReplyHeader), so only keep quotes that actually carry text.
@@ -143,7 +163,6 @@ private enum class St { BOLD, ITALIC, UNDERLINE, STRIKE, MASK, LINK }
 
 private class MessageActions(
     val previews: Map<String, LinkPreview>,
-    val revealed: Set<Int>,
     val toggle: (Int) -> Unit,
     val showProfile: (Long) -> Unit,
 )
@@ -175,7 +194,7 @@ private fun spanFor(styles: Set<St>, linkColor: Color, maskBg: Color): SpanStyle
         fontWeight = if (St.BOLD in styles) FontWeight.Bold else null,
         fontStyle = if (St.ITALIC in styles) FontStyle.Italic else null,
         textDecoration = if (deco.isEmpty()) null else TextDecoration.combine(deco),
-        color = if (St.LINK in styles) linkColor else Color.Unspecified,
+        color = if (St.MASK in styles) maskBg else if (St.LINK in styles) linkColor else Color.Unspecified,
         background = if (St.MASK in styles) maskBg else Color.Unspecified,
     )
 }
@@ -232,9 +251,9 @@ private fun buildInline(text: String, linkColor: Color, maskBg: Color, actions: 
                 g[3] != null -> walk(b, g[3]!!.value, styles + St.UNDERLINE)
                 g[4] != null -> walk(b, g[4]!!.value, styles + St.STRIKE)
                 g[5] != null -> {
-                    val id = g[5]!!.value.toIntOrNull() ?: continue
+                    val id = g[5]!!.value.substringBefore(':').toIntOrNull() ?: continue
                     b.withLink(LinkAnnotation.Clickable("mask:$id") { actions.toggle(id) }) {
-                        appendStyled(this, if (id in actions.revealed) " 收起 " else " 查看剧透 ", styles + St.MASK + St.LINK)
+                        appendStyled(this, g[5]!!.value.substringAfter(':'), styles + St.MASK)
                     }
                 }
                 g[7] != null -> {
@@ -319,9 +338,8 @@ fun BBCodeMessage(
     var revealed by remember(message) { mutableStateOf(emptySet<Int>()) }
     val profile by rememberUpdatedState(onShowProfile)
     val actions = remember(message, revealed, previews) {
-        MessageActions(previews, revealed, { id ->
-            revealed = if (id in revealed) revealed - id
-                else revealed + id
+        MessageActions(previews, { id ->
+            revealed = revealed + id
         }, { profile(it) })
     }
     val body = remember(message, revealed) { MessageLayout(message, revealed) }
@@ -344,6 +362,10 @@ private fun MessageBlocks(body: MessageLayout, modifier: Modifier) {
         blocks.forEach { block ->
             when (block) {
                 is TextBlock -> InlineText(block.text.trim('\n', '\r'))
+                is MaskedImageBlock -> {
+                    val actions = LocalActions.current
+                    MaskedPhoto(block.url, LocalMessageMenu.current) { actions.toggle(block.id) }
+                }
                 is ImageBlock -> {
                     ImageStack(block.urls, body.photos, photoIndex)
                     photoIndex += block.urls.size
@@ -368,7 +390,7 @@ private fun InlineText(
     val cs = MaterialTheme.colorScheme
     val actions = LocalActions.current
     val result = remember(text, cs.primary, cs.surfaceVariant, actions) {
-        buildInline(text, linkColor = cs.primary, maskBg = cs.surfaceVariant, actions = actions)
+        buildInline(text, linkColor = cs.primary, maskBg = Color(0xFF555555), actions = actions)
     }
     Text(
         text = result.annotated,
@@ -514,8 +536,10 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
     ) {
         Row(Modifier.padding(start = 5.dp, top = 6.dp, bottom = 6.dp).width(3.dp)
             .fillMaxHeight().clip(CircleShape).background(cs.primary)) {}
-        val thumb = reply.firstImage.takeUnless { reply.firstImageMasked || reply.content.contains("[mask]", true) }
-        if (!thumb.isNullOrBlank()) {
+        val thumb = reply.firstImage
+        if (!thumb.isNullOrBlank() && (reply.firstImageMasked || reply.content.contains("[mask]", true))) {
+            BlurredThumbnail(thumb, Modifier.padding(start = 6.dp).size(32.dp).clip(RoundedCornerShape(8.dp)))
+        } else if (!thumb.isNullOrBlank()) {
             AsyncImage(
                 model = thumb,
                 contentDescription = null,

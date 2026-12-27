@@ -35,6 +35,29 @@ class MessageMarkupTest {
         assertEquals(listOf("a", "b", "c", "a"), MessageLayout(src, setOf(src.indexOf("[mask]"))).photos)
     }
 
+    @Test fun maskedPhotoStaysOutOfViewerUntilRevealed() {
+        val url = "https://lsky.ry.mk/i/2026/example.gif?x=2"
+        val src = "前[MASK] [img]$url[/img] [/mask]后"
+        val hidden = MessageLayout(src, emptySet())
+        assertEquals(MaskedImageBlock(1, url), hidden.blocks[1])
+        assertTrue(hidden.photos.isEmpty())
+        assertEquals(listOf(url), MessageLayout(src, setOf(1)).photos)
+        assertEquals("https://lsky.ry.mk/i/thumbs/2026/example.gif?x=2", maskedThumbnail(url))
+        assertEquals(maskedThumbnail(url), maskedThumbnail(maskedThumbnail(url)))
+        assertEquals("https://other.org/i/a", maskedThumbnail("https://other.org/i/a"))
+    }
+
+    @Test fun hiddenTextAndNestedImagesDoNotExposeSources() {
+        val src = "[mask]外[mask][img]https://example.org/a[/img][/mask][/mask]"
+        val hidden = MessageLayout(src, emptySet())
+        assertFalse(hidden.blocks.toString().contains("example.org"))
+        assertFalse(hidden.blocks.toString().contains("外"))
+        assertTrue(MessageLayout(src, setOf(0)).blocks.last() is MaskedImageBlock)
+        assertEquals("口口\nxx", maskCover("保密\nhi"))
+        assertFalse(MessageLayout("[mask][img]file:///a[/img][/mask]", emptySet())
+            .blocks.any { it is MaskedImageBlock })
+    }
+
     @Test fun webLinksOnly() {
         assertTrue(isHttpUrl("https://bgm.tv/subject/1"))
         assertFalse(isHttpUrl("intent://example.org"))
