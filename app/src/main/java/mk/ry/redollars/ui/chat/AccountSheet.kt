@@ -158,7 +158,6 @@ private fun AlertSettings(realtime: Boolean, onRealtime: (Boolean) -> Unit) {
     var enabled by remember { mutableStateOf(allowed()) }
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         enabled = allowed()
-        if (!enabled && realtime) onRealtime(false)
         onPauseOrDispose {}
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -167,6 +166,6 @@ private fun AlertSettings(realtime: Boolean, onRealtime: (Boolean) -> Unit) {
             context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
         }) { Text("系统通知设置") }
-        Switch(checked = realtime, onCheckedChange = onRealtime, enabled = enabled)
+        Switch(checked = realtime, onCheckedChange = onRealtime, enabled = enabled || realtime)
     }
 }

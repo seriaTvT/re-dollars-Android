@@ -30,6 +30,8 @@ import mk.ry.redollars.data.db.toDto
 import mk.ry.redollars.data.db.toEntity
 import mk.ry.redollars.di.ApplicationScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import mk.ry.redollars.net.DollarsWs
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.net.visibleTo
@@ -69,6 +71,15 @@ class MessageRepository @Inject constructor(
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val rest = RestApi(http)
+    // Snapshot the old owner once. A later login must never claim an unowned cache.
+    private val legacyOwner = prefs.getLong("legacy_cache_owner", -1L).takeIf { it >= 0 }
+        ?: alerts.account.also { prefs.edit().putLong("legacy_cache_owner", it).apply() }
+    private val credentials = CredentialSlot(prefs, "dollars_auth_token")
+    private val pushCredentials = CredentialSlot(prefs, "registered_push")
+    @Volatile private var account = AccountScope(0)
+    private val ownUid get() = account.uid
+    private var favoritesVersion = 0L
+    private var notificationsVersion = 0L
     private val ws = DollarsWs(http, scope, ::onWsEvent)
     val openListen = MutableStateFlow(false)
     val realtime = MutableStateFlow(false)
@@ -87,7 +98,7 @@ class MessageRepository @Inject constructor(
     // ---- Blocked users: two separately-managed lists, persisted so blocked users
     // stay hidden on cold start. Room keeps the rows, display filters them.
     //  * RD (app-local) list: toggled from the profile sheet, unblockable for good.
-    //  * Bangumi list: data_ignore_users harvested from the logged-in WebView page
+    //  * Bangumi list: data_ignore_users harvested from the verified site homepage
     //    (as user.ts reads it on the web). Owned by the site — the app can only lift
     //    a block *locally* via an override; the site's ignore list is never touched.
 
@@ -112,14 +123,15 @@ class MessageRepository @Inject constructor(
     private fun effectiveBlocked(): Set<Long> =
         _localBlocked.value + (_siteBlocked.value - _siteUnblocked.value)
 
-    private fun loadUidSet(key: String): Set<Long> =
-        prefs.getString(key, null)
+    private fun loadUidSet(key: String, owner: AccountScope = account): Set<Long> =
+        (prefs.getString(owner.key(key), null) ?: if (owner.uid > 0 && owner.uid == legacyOwner)
+            prefs.getString(key, null) else null)
             ?.let { runCatching { AppJson.decodeFromString(blockListSerializer, it) }.getOrNull() }
             ?.toSet() ?: emptySet()
 
     private fun persistUidSet(key: String, set: Set<Long>) {
         prefs.edit()
-            .putString(key, AppJson.encodeToString(blockListSerializer, set.toList()))
+            .putString(account.key(key), AppJson.encodeToString(blockListSerializer, set.toList()))
             .apply()
     }
 
@@ -154,7 +166,9 @@ class MessageRepository @Inject constructor(
      * so repeat launches skip the network (initializeBlockedUsers in user.ts).
      */
     fun setSiteIgnoreList(raw: List<String>) {
-        scope.launch {
+        val owner = account
+        if (owner.uid <= 0) return
+        scope.launch(Dispatchers.Main.immediate) {
             val uids = mutableSetOf<Long>()
             val cache = loadNameCache().toMutableMap()
             val unresolved = mutableListOf<String>()
@@ -169,6 +183,7 @@ class MessageRepository @Inject constructor(
             if (unresolved.isNotEmpty()) {
                 val resolved = runCatching { rest.lookupUsersByName(unresolved) }
                     .getOrDefault(emptyMap())
+                if (!account.accepts(owner)) return@launch
                 if (resolved.isNotEmpty()) {
                     uids.addAll(resolved.values)
                     cache.putAll(resolved)
@@ -240,14 +255,36 @@ class MessageRepository @Inject constructor(
     val notifications: StateFlow<List<NotificationItem>> = _notifications.asStateFlow()
 
     private val typingClearJobs = HashMap<Long, Job>()
-    @Volatile private var ownUid = 0L
+    /** Only import the legacy device-wide cache for the last known reminder owner. */
+    private fun migrateCache(owner: AccountScope) {
+        if (owner.uid <= 0 || owner.uid != legacyOwner) return
+        val editor = prefs.edit()
+        for (name in listOf(PREF_FAVORITES, PREF_BLOCKED, PREF_SITE_BLOCKED, PREF_SITE_UNBLOCKED)) {
+            val legacy = prefs.getString(name, null) ?: continue
+            if (!prefs.contains(owner.key(name))) editor.putString(owner.key(name), legacy)
+            editor.remove(name)
+        }
+        editor.apply()
+    }
 
-    /** (Re)identify the WebSocket as [uid]. Catch-up runs on the Status(true) transition.
-     *  Passing [name] enables presence sharing so our typing is attributed to us. */
-    fun connect(uid: Long, name: String? = null, avatar: String? = null) {
-        if (ownUid != uid) _notifications.value = emptyList()
-        if (uid == 0L) authToken = null
-        ownUid = uid
+    /** Change account on the main thread. A reconnect invalidates outstanding account requests. */
+    fun connect(uid: Long, name: String? = null, avatar: String? = null, verifiedToken: String? = null) {
+        require(uid == 0L || !verifiedToken.isNullOrBlank())
+        val next = AccountScope(uid)
+        migrateCache(next)
+        authToken = verifiedToken
+        if (ownUid != uid) {
+            typingClearJobs.values.forEach { it.cancel() }
+            typingClearJobs.clear()
+            _typingUsers.value = emptyList()
+            _notifications.value = emptyList()
+            _favorites.value = if (uid > 0) loadFavoritesCache(next) else emptyList()
+            _localBlocked.value = loadUidSet(PREF_BLOCKED, next)
+            _siteBlocked.value = loadUidSet(PREF_SITE_BLOCKED, next)
+            _siteUnblocked.value = loadUidSet(PREF_SITE_UNBLOCKED, next)
+            onBlockedChanged()
+        }
+        account = next
         ws.connect(uid, name, avatar)
     }
 
@@ -262,58 +299,59 @@ class MessageRepository @Inject constructor(
     }
 
     /** Resolve a uid's cached profile (true nickname + avatar) from the backend. */
-    suspend fun fetchUserProfile(uid: Long): UserProfileDto? =
-        runCatching { rest.getUser(uid) }.getOrNull()
+    suspend fun fetchUserProfile(uid: Long): UserProfileDto? = rest.getUser(uid)
 
     /** Mention autocomplete: users whose nickname/username matches [query]. */
     suspend fun searchUsers(query: String): List<UserSearchDto> =
-        runCatching { rest.searchUsers(query) }.getOrDefault(emptyList())
+        rest.searchUsers(query)
 
-    /** Full-text message search (newest first). */
     // Context pages can be arbitrarily far from the contiguous Room tail.
     suspend fun context(id: Long) = rest.context(id)
     suspend fun firstOn(date: java.time.LocalDate) = rest.firstOn(date)
 
-    suspend fun searchMessages(query: String, offset: Int): List<MessageDto> =
-        runCatching { rest.searchMessages(query, offset) }.getOrDefault(emptyList())
+    suspend fun searchMessages(query: String, offset: Int) = rest.searchMessages(query, offset)
 
     /** One page of the chat media wall. */
-    suspend fun fetchGallery(offset: Int): GalleryResponse? =
-        runCatching { rest.fetchGallery(offset) }.getOrNull()
+    suspend fun fetchGallery(offset: Int): GalleryResponse? = rest.fetchGallery(offset)
 
     // ---- Sticker favorites (favorites.ts): image URLs, local cache + backend sync ----
 
     private val favListSerializer = ListSerializer(String.serializer())
 
-    private val _favorites = MutableStateFlow(loadFavoritesCache())
+    private val _favorites = MutableStateFlow<List<String>>(emptyList())
     val favorites: StateFlow<List<String>> = _favorites.asStateFlow()
 
-    private fun loadFavoritesCache(): List<String> =
-        prefs.getString(PREF_FAVORITES, null)
+    private fun loadFavoritesCache(owner: AccountScope): List<String> =
+        prefs.getString(owner.key(PREF_FAVORITES), null)
             ?.let { runCatching { AppJson.decodeFromString(favListSerializer, it) }.getOrNull() }
             ?: emptyList()
 
     private fun persistFavorites(list: List<String>) {
+        favoritesVersion++
         _favorites.value = list
-        prefs.edit().putString(PREF_FAVORITES, AppJson.encodeToString(favListSerializer, list)).apply()
+        prefs.edit().putString(account.key(PREF_FAVORITES), AppJson.encodeToString(favListSerializer, list)).apply()
     }
 
     /** Union the backend's list with local additions (favorites.ts sync semantics). */
     suspend fun syncFavorites() {
-        if (ownUid <= 0) return
-        val server = runCatching { rest.fetchFavorites(ownUid) }.getOrNull() ?: return
+        val owner = account
+        if (owner.uid <= 0) return
+        val version = favoritesVersion
+        val server = rest.fetchFavorites(owner.uid) ?: return
+        if (!account.accepts(owner) || version != favoritesVersion) return
         val merged = (server + _favorites.value).distinct()
         if (merged != _favorites.value) persistFavorites(merged)
     }
 
     /** Local-first; the backend write is fire-and-forget like the web's. */
     suspend fun addFavorite(url: String) {
-        if (url.isBlank() || url in _favorites.value) return
+        if (ownUid <= 0 || url.isBlank() || url in _favorites.value) return
         persistFavorites(listOf(url) + _favorites.value)
         if (ownUid > 0) runCatching { rest.addFavorite(ownUid, url) }
     }
 
     suspend fun removeFavorite(url: String) {
+        if (ownUid <= 0) return
         persistFavorites(_favorites.value - url)
         if (ownUid > 0) runCatching { rest.removeFavorite(ownUid, url) }
     }
@@ -364,32 +402,43 @@ class MessageRepository @Inject constructor(
     suspend fun checkBackgroundMentions() {
         val owner = alerts.account
         if (owner <= 0 || !alerts.enabled()) return
-        val token = savedToken() ?: return
+        val stamp = account
+        val token = runCatching { savedToken() }.getOrNull() ?: return
         when (checkToken(token, owner)) {
             AuthCheck.VERIFIED -> Unit
             AuthCheck.UNAVAILABLE -> return
             else -> {
-                if (alerts.account == owner && token == savedToken()) disableAlerts()
+                withContext(Dispatchers.Main.immediate) {
+                    if (account === stamp && alerts.account == owner) disableAlerts()
+                }
                 return
             }
         }
-        val items = runCatching { rest.fetchNotifications(owner) }.getOrNull() ?: return
-        items.filterNot { it.uid in _blockedUsers.value }.take(5).asReversed().forEach {
+        val items = rest.fetchNotifications(owner) ?: return
+        if (account !== stamp || alerts.account != owner) return
+        val user = AccountScope(owner)
+        val blocked = loadUidSet(PREF_BLOCKED, user) +
+            (loadUidSet(PREF_SITE_BLOCKED, user) - loadUidSet(PREF_SITE_UNBLOCKED, user))
+        items.filterNot { it.uid in blocked }.take(5).asReversed().forEach {
             alerts.deliver(owner, it)
         }
     }
 
     suspend fun refreshNotifications() {
         if (ownUid <= 0) return
-        val uid = ownUid
-        val list = runCatching { rest.fetchNotifications(uid) }.getOrNull() ?: return
-        if (uid != ownUid) return
+        val owner = account
+        val uid = owner.uid
+        val version = ++notificationsVersion
+        val list = rest.fetchNotifications(uid) ?: return
+        if (!account.accepts(owner) || notificationsVersion != version) return
         _notifications.value = list.filterNot { it.uid in _blockedUsers.value }
-        _notifications.value.take(5).asReversed().forEach { alerts.deliver(uid, it) }
+        val newest = _notifications.value.take(5).asReversed()
+        scope.launch { newest.forEach { alerts.deliver(uid, it) } }
     }
 
     suspend fun markNotificationRead(id: Long) {
         if (ownUid <= 0) return
+        notificationsVersion++
         _notifications.value.find { it.id == id }?.let { alerts.clearDisplayed(it.messageId) }
         _notifications.value = _notifications.value.filterNot { it.id == id }
         runCatching { rest.markNotificationRead(id, ownUid) }
@@ -397,6 +446,7 @@ class MessageRepository @Inject constructor(
 
     suspend fun markAllNotificationsRead() {
         if (ownUid <= 0) return
+        notificationsVersion++
         alerts.clearDisplayed()
         _notifications.value = emptyList()
         runCatching { rest.markAllNotificationsRead(ownUid) }
@@ -407,11 +457,12 @@ class MessageRepository @Inject constructor(
     // A saved token is a candidate only. Uploads and FCM require a verified session.
     @Volatile private var authToken: String? = null
 
-    fun savedToken(): String? = prefs.getString(PREF_AUTH_TOKEN, null)
+    suspend fun savedToken() = credentials.read()
+    suspend fun saveVerifiedToken(token: String) = credentials.write(token)
 
-    fun setAuthToken(token: String?) {
-        authToken = token
-        prefs.edit().putString(PREF_AUTH_TOKEN, token).apply()
+    fun forgetToken() {
+        authToken = null
+        credentials.clear()
     }
 
     suspend fun checkToken(token: String, uid: Long): AuthCheck = try {
@@ -435,9 +486,9 @@ class MessageRepository @Inject constructor(
         scope.launch {
             pushLock.lock()
             try {
-                val old = prefs.getString("registered_push", null) ?: return@launch
+                val old = runCatching { pushCredentials.read() }.getOrNull() ?: return@launch
                 if (alerts.account == 0L && runCatching { rest.unregisterPush(old) }.getOrDefault(false))
-                    prefs.edit().remove("registered_push").apply()
+                    pushCredentials.clear()
             } finally { pushLock.unlock() }
         }
     }
@@ -445,10 +496,20 @@ class MessageRepository @Inject constructor(
     suspend fun registerPushToken(fcmToken: String) {
         pushLock.lock()
         try {
-            if (alerts.account <= 0) return
-            val token = authToken ?: savedToken() ?: return
+            val owner = alerts.account
+            val stamp = account
+            if (owner <= 0) return
+            val token = authToken?.takeIf { stamp.uid == owner } ?: run {
+                val saved = runCatching { savedToken() }.getOrNull() ?: return
+                if (checkToken(saved, owner) != AuthCheck.VERIFIED) return
+                saved
+            }
+            if (alerts.account != owner || stamp !== account) return
             val ok = runCatching { rest.registerPush(fcmToken, token) }.getOrDefault(false)
-            if (ok) prefs.edit().putString("registered_push", fcmToken).apply()
+            if (ok) {
+                if (alerts.account != owner) runCatching { rest.unregisterPush(fcmToken) }
+                else runCatching { pushCredentials.write(fcmToken) }
+            }
             log(if (ok) "Push token registered" else "Push token registration failed")
         } finally { pushLock.unlock() }
     }
@@ -561,19 +622,19 @@ class MessageRepository @Inject constructor(
                     listen.onConnect()
                     resubscribePresence()
                     requestSync()
-                    scope.launch {
-                        refreshNotifications()
-                        syncFavorites()
-                    }
+                    scope.launch(Dispatchers.Main.immediate) { refreshNotifications() }
+                    scope.launch(Dispatchers.Main.immediate) { syncFavorites() }
                 }
             }
             is WsEvent.OnlineCount -> _onlineCount.value = event.count
             is WsEvent.NewMessages -> {
                 scope.launch { dao.upsertAll(event.messages.map { it.toEntity() }) }
                 // A delivered message implies its author stopped typing.
-                for (m in event.messages) clearTyping(m.uid)
+                scope.launch(Dispatchers.Main.immediate) {
+                    for (m in event.messages) clearTyping(m.uid)
+                }
             }
-            is WsEvent.Typing -> onTyping(event)
+            is WsEvent.Typing -> scope.launch(Dispatchers.Main.immediate) { onTyping(event) }
             is WsEvent.ReactionAdd -> scope.launch {
                 patchReactions(event.messageId) { list ->
                     // The server broadcasts remove-then-add on replace, but dedupe anyway.
@@ -587,11 +648,15 @@ class MessageRepository @Inject constructor(
                 }
             }
             is WsEvent.Notification -> {
-                val owner = ownUid
-                if (owner <= 0 || event.item.uid in _blockedUsers.value) return
-                scope.launch { alerts.deliver(owner, event.item) }
-                _notifications.value =
-                    listOf(event.item) + _notifications.value.filterNot { it.id == event.item.id }
+                val owner = account
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (!account.accepts(owner) || event.owner != owner.uid ||
+                        event.item.uid in _blockedUsers.value) return@launch
+                    notificationsVersion++
+                    _notifications.value =
+                        listOf(event.item) + _notifications.value.filterNot { it.id == event.item.id }
+                    scope.launch { alerts.deliver(owner.uid, event.item) }
+                }
             }
             is WsEvent.Presence -> {
                 val current = _onlineUsers.value.toMutableSet()
@@ -622,7 +687,7 @@ class MessageRepository @Inject constructor(
             _typingUsers.value = _typingUsers.value.filterNot { it.id == uid } + event.user
             typingClearJobs.remove(uid)?.cancel()
             // Mirrors the userscript's TYPING_AUTO_CLEAR: drop stale indicators after 10s.
-            typingClearJobs[uid] = scope.launch {
+            typingClearJobs[uid] = scope.launch(Dispatchers.Main.immediate) {
                 kotlinx.coroutines.delay(10_000)
                 clearTyping(uid)
             }
@@ -641,6 +706,11 @@ class MessageRepository @Inject constructor(
     }
 
     init {
+        // Also upgrade credentials when the first launch after an update is offline.
+        scope.launch {
+            if (prefs.contains("dollars_auth_token")) runCatching { credentials.read() }
+            if (prefs.contains("registered_push")) runCatching { pushCredentials.read() }
+        }
         ws.networkChanged(!_offline.value)
         network.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             private var current: Network? = network.activeNetwork
@@ -696,7 +766,6 @@ class MessageRepository @Inject constructor(
         const val CATCHUP_PAGE = 100
         /** Backfill at most this many pages before jumping to the live tail instead. */
         const val MAX_CATCHUP_PAGES = 5
-        const val PREF_AUTH_TOKEN = "dollars_auth_token"
         const val PREF_FAVORITES = "sticker_favorites"
         const val PREF_BLOCKED = "blocked_users"
         /** Resolved uids from Bangumi's data_ignore_users (refreshed on each harvest). */

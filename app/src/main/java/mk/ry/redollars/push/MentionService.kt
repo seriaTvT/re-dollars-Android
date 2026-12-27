@@ -33,8 +33,8 @@ class MentionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP || !repo.alerts.enabled() || repo.alerts.account <= 0) {
-            repo.alerts.stopLive()
+        if (intent?.action == STOP) repo.alerts.setRequested(false)
+        if (!repo.alerts.canRunLive()) {
             stopSelf()
         } else repo.setRealtime(true)
         return START_NOT_STICKY

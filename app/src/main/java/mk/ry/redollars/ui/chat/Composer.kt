@@ -9,6 +9,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -46,6 +47,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
@@ -114,8 +116,10 @@ fun ChatComposer(
     uid: Long?,
     sending: Boolean,
     uploading: Boolean,
+    onCancelUpload: () -> Unit,
     restoring: Boolean,
     waitingForNetwork: Boolean,
+    onRetryRecovery: (() -> Unit)?,
     status: String?,
     focusRequest: Int,
     onJumpTo: (Long) -> Unit,
@@ -204,7 +208,13 @@ fun ChatComposer(
     Surface(color = cs.surface) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding()
             .then(if (showSmilies) Modifier else Modifier.imePadding())) {
-            if (status != null) {
+            if (uploading) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(status ?: "正在上传…", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
+                    TextButton(onClick = onCancelUpload) { Text("取消上传") }
+                }
+            } else if (status != null) {
                 Text(
                     text = status,
                     style = MaterialTheme.typography.labelSmall,
@@ -230,6 +240,11 @@ fun ChatComposer(
             } else if (waitingForNetwork) {
                 Text("联网后自动恢复登录", Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
                     style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+            } else if (!enabled && onRetryRecovery != null) {
+                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.Center) {
+                    FilledTonalButton(onClick = onRetryRecovery) { Text("重试恢复登录") }
+                    TextButton(onClick = onLogin) { Text("重新授权") }
+                }
             } else if (!enabled) {
                 FilledTonalButton(
                     onClick = onLogin,

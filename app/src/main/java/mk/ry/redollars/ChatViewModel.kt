@@ -17,6 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import mk.ry.redollars.net.AuthCheck
+import mk.ry.redollars.net.BangumiSession
+import mk.ry.redollars.net.SiteProbe
+import mk.ry.redollars.net.PostingContext
+import mk.ry.redollars.net.PostReceipt
 import mk.ry.redollars.listen.ListenFailure
 import mk.ry.redollars.listen.ListenService
 import mk.ry.redollars.listen.RoomAction
@@ -37,6 +41,7 @@ import mk.ry.redollars.net.AppJson
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.net.NotificationItem
 import mk.ry.redollars.net.UploadResult
+import mk.ry.redollars.net.UploadBody
 import mk.ry.redollars.net.UserSearchDto
 import mk.ry.redollars.net.WsUser
 import mk.ry.redollars.voice.VoiceRecorder
@@ -44,13 +49,10 @@ import mk.ry.redollars.ui.theme.ThemeMode
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
-import okio.BufferedSink
-import okio.source
 import java.io.File
-import java.io.IOException
 import javax.inject.Inject
 
-data class SessionInfo(val uid: Long, val name: String, val formhash: String, val avatar: String? = null)
+data class SessionInfo(val uid: Long, val name: String, val avatar: String? = null)
 
 /** A recorded voice clip: playable locally at once, sendable once [url] is set. */
 data class VoiceDraft(
@@ -63,6 +65,7 @@ data class VoiceDraft(
 @HiltViewModel
 class ChatViewModel @Inject constructor(
     private val repo: MessageRepository,
+    private val bangumi: BangumiSession,
     @param:ApplicationContext private val appContext: Context,
 ) : ViewModel() {
 
@@ -101,7 +104,13 @@ class ChatViewModel @Inject constructor(
     val listen = repo.listen
     var roomBusy by mutableStateOf(false)
         private set
-    val roomUploadProgress = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
+    private val roomUpload = mk.ry.redollars.listen.RoomUpload()
+    val roomUploadProgress = roomUpload.progress
+
+    fun cancelRoomUpload() {
+        if (roomUpload.cancel()) roomNotice = "上传已取消，未加入队列"
+    }
+
     var roomNotice by mutableStateOf<String?>(null)
     var roomActionVersion by mutableStateOf(0)
         private set
@@ -127,6 +136,10 @@ class ChatViewModel @Inject constructor(
     fun submitRoom(action: RoomAction) = roomRequest { action }
 
     fun orderAudio(uri: Uri, title: String, joinAfter: Boolean) = roomRequest(joinAfter) {
+        roomUpload.prepare { report -> prepareAudio(uri, title, report) }
+    }
+
+    private suspend fun prepareAudio(uri: Uri, title: String, report: (Int) -> Unit): RoomAction.Upload =
         withContext(Dispatchers.IO) {
             val size = contentLength(uri)
             if (size !in 1..MAX_FILE_BYTES.toLong()) throw ListenFailure("请选择不超过 200 MB 的本地音频")
@@ -143,14 +156,11 @@ class ChatViewModel @Inject constructor(
             }.getOrNull() ?: throw ListenFailure("无法读取音频时长")
             if (duration !in 1..1_200_000L) throw ListenFailure("音频最长 20 分钟")
             val name = displayName(uri) ?: "audio"
-            roomUploadProgress.value = 0
-            val upload = repo.uploadFile(uriRequestBody(uri, mime, size) { percent ->
-                roomUploadProgress.value = percent
-            }, name)
+            ensureActive()
+            val upload = repo.uploadFile(uriRequestBody(uri, mime, size, progress = report), name)
             val url = upload.url ?: throw ListenFailure("上传失败，请检查文件和网络")
             RoomAction.Upload(url, title.trim().ifBlank { name.substringBeforeLast('.') }, duration)
         }
-    }
 
     private fun roomRequest(joinAfter: Boolean = false, makeAction: suspend () -> RoomAction) {
         if (roomBusy || !authReady) return
@@ -164,6 +174,7 @@ class ChatViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val action = makeAction()
+                ensureActive()
                 if (!authReady || session?.uid != owner) throw ListenFailure("账号已变更，请重新点歌")
                 listen.submit(action)
                 if (session?.uid != owner) return@launch
@@ -176,7 +187,6 @@ class ChatViewModel @Inject constructor(
                 ensureActive()
                 roomNotice = "未收到确认，请先检查队列"
             } finally {
-                roomUploadProgress.value = null
                 roomBusy = false
             }
         }
@@ -210,7 +220,7 @@ class ChatViewModel @Inject constructor(
 
     // ---- UI-only state ----
     var session by mutableStateOf<SessionInfo?>(null); private set
-    val restoring get() = !showLogin && pageUrl != null && session == null
+    val restoring get() = !showLogin && session == null && (probing || pageUrl != null || recovery.pending)
     var showLogin by mutableStateOf(false); private set
     /** Account sheet (identity + backend status + logout) for a logged-in user. */
     var showAccount by mutableStateOf(false)
@@ -292,6 +302,9 @@ class ChatViewModel @Inject constructor(
     private var draftOwner: Long? = null
     private var candidate: Long? = null
     private var returnedToken: String? = null
+    private var probing by mutableStateOf(false)
+    private var probeJob: Job? = null
+    private var ignoreList: List<String>? = null
     private var validation: Job? = null
     private var timeout: Job? = null
     private var clearingCookies = false
@@ -311,19 +324,32 @@ class ChatViewModel @Inject constructor(
         private set
     internal var possibleEcho by mutableStateOf<Long?>(null)
         private set
-    private var retryLogin by mutableStateOf(false)
-    val waitingForNetwork get() = retryLogin && offline.value
+    private var foreground = false
+    private val recovery = SessionRecovery(viewModelScope, {
+        if (session == null && !showLogin && !clearingCookies) beginLogin(silent = true)
+    })
+    val waitingForNetwork get() = recovery.pending && offline.value
+    val recoveryFailed get() = recovery.exhausted
+
+    fun retryRecovery() {
+        if (!recovery.exhausted || session != null || showLogin || clearingCookies) return
+        recovery.reset()
+        recovery.request()
+    }
     private var pending by mutableStateOf<PendingPost?>(null)
     private var verifying by mutableStateOf(false)
-    val sending get() = pending != null || verifying
+    private val preparation = PostPreparation()
+    private val preparing get() = preparation.current
+    private var postingContext: PostingContext? = null
+    private var useBrowser by mutableStateOf(false)
+    internal val browserPreparation get() = if (useBrowser) preparing else null
+    val sending get() = preparing != null || pending != null || verifying
     private var postTimeout: Job? = null
 
     init {
         viewModelScope.launch {
             offline.collect { disconnected ->
-                if (!disconnected && retryLogin && session == null && !showLogin && !clearingCookies) {
-                    beginLogin(silent = true)
-                }
+                recovery.update(foreground, !disconnected)
             }
         }
         viewModelScope.launch { repo.logs.collect { log(it) } }
@@ -337,9 +363,16 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    val realtime = repo.realtime
+    internal val reminderPreference = repo.alerts.preference
     fun toggleRealtime(enabled: Boolean) {
-        if (enabled && authReady) repo.alerts.startLive() else repo.alerts.stopLive()
+        if (!authReady) return
+        repo.alerts.setRequested(enabled)
+        if (enabled) refreshRealtime()
+    }
+
+    fun refreshRealtime() {
+        val uid = session?.uid ?: return
+        repo.alerts.reconcileLive(uid, repo.realtime.value, foreground)
     }
 
     fun shouldAskNotifications(): Boolean {
@@ -360,9 +393,7 @@ class ChatViewModel @Inject constructor(
         if (started) return
         started = true
         repo.connect(uid = 0)
-        if (hadPriorSession) {
-            if (offline.value) retryLogin = true else beginLogin(silent = true)
-        }
+        if (hadPriorSession) recovery.request()
     }
 
     fun openLogin() {
@@ -370,24 +401,61 @@ class ChatViewModel @Inject constructor(
     }
 
     private fun beginLogin(silent: Boolean) {
-        retryLogin = false
+        if (!silent) recovery.reset()
         resetAttempt()
         showLogin = !silent
         sendStatus = if (silent) "正在恢复登录…" else null
-        navigate(if (silent) HOME else "$HOME/login")
+        if (!silent) {
+            navigate("$HOME/login")
+            return
+        }
+        probing = true
+        val attempt = pageId
+        armTimeout()
+        probeJob = viewModelScope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            val result = bangumi.probe()
+            ensureActive()
+            if (pageId != attempt) return@launch
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            when (result) {
+                is SiteProbe.Candidate -> {
+                    log("Session: native homepage (${elapsed}ms)")
+                    postingContext = result.posting
+                    ignoreList = result.ignored
+                    onLoggedIn(result.info)
+                }
+                SiteProbe.BrowserRequired -> {
+                    log("Session: WebView fallback (${elapsed}ms)")
+                    probing = false
+                    navigate(HOME)
+                }
+                SiteProbe.Unavailable -> failLogin("暂时无法连接 Bangumi，请稍后重试", temporary = true)
+            }
+        }
     }
 
     private fun navigate(url: String?) {
         pageId++
         pageUrl = url
         timeout?.cancel()
-        if (url != null) timeout = viewModelScope.launch {
+        if (url != null) armTimeout()
+    }
+
+    private fun armTimeout() {
+        timeout = viewModelScope.launch {
             delay(if (showLogin) 180_000 else 20_000)
             failLogin("登录超时，请重试", temporary = true)
         }
     }
 
     private fun resetAttempt() {
+        postingContext = null
+        useBrowser = false
+        probeJob?.cancel()
+        probeJob = null
+        probing = false
+        ignoreList = null
         validation?.cancel()
         validation = null
         candidate = null
@@ -398,12 +466,15 @@ class ChatViewModel @Inject constructor(
     }
 
     fun failLogin(reason: String, temporary: Boolean = false) {
-        retryLogin = temporary && !showLogin && sessionHintPrefs.getBoolean("had_session", false)
-        if (temporary) repo.alerts.stopLive() else repo.disableAlerts()
+        val silent = !showLogin && sessionHintPrefs.getBoolean("had_session", false)
+        if (temporary) repo.alerts.pauseLive() else repo.disableAlerts()
         resetAttempt()
         stopTyping()
-        if (recordingVoice) cancelVoiceRecording()
+        uploadJob?.cancel()
+        roomUpload.cancel()
+        if (recordingVoice || voiceUpload?.isActive == true) cancelVoiceRecording()
         session = null
+        preparation.cancel()
         showAccount = false
         postTimeout?.cancel()
         checkJob?.cancel()
@@ -414,6 +485,7 @@ class ChatViewModel @Inject constructor(
         pending = null
         repo.connect(0)
         sendStatus = reason
+        recovery.failed(temporary, silent)
     }
 
     fun onGuestPage() {
@@ -423,7 +495,7 @@ class ChatViewModel @Inject constructor(
     }
 
     fun onLoggedIn(info: SessionInfo) {
-        if (pageUrl == null || authNonce != null || validation?.isActive == true) return
+        if ((!probing && pageUrl == null) || authNonce != null || validation?.isActive == true) return
         if (candidate != null && candidate != info.uid) {
             failLogin("授权账号与 Bangumi 不一致，请重试")
             return
@@ -434,8 +506,15 @@ class ChatViewModel @Inject constructor(
             repo.connect(0)
         }
         val fresh = returnedToken
-        val token = fresh ?: repo.savedToken()
         validation = viewModelScope.launch {
+            val token = try {
+                fresh ?: repo.savedToken()
+            } catch (_: Exception) {
+                ensureActive()
+                failLogin("暂时无法读取本机凭据，请重试", temporary = true)
+                return@launch
+            }
+            ensureActive()
             val result = if (token == null) AuthCheck.INVALID else repo.checkToken(token, info.uid)
             ensureActive()
             when (result) {
@@ -445,7 +524,7 @@ class ChatViewModel @Inject constructor(
                         failLogin("授权未通过，请确认使用同一个 Bangumi 账号")
                     } else {
                         repo.disableAlerts()
-                        repo.setAuthToken(null)
+                        repo.forgetToken()
                         if (!showLogin) {
                             failLogin("需要重新授权，请点击登录")
                             return@launch
@@ -456,7 +535,21 @@ class ChatViewModel @Inject constructor(
                     }
                 }
                 AuthCheck.VERIFIED -> {
-                    val profile = repo.fetchUserProfile(info.uid)
+                    val verified = requireNotNull(token)
+                    if (fresh != null) {
+                        val stored = try {
+                            repo.saveVerifiedToken(verified)
+                        } catch (_: Exception) {
+                            ensureActive()
+                            false
+                        }
+                        ensureActive()
+                        if (!stored) {
+                            failLogin("无法安全保存授权，请稍后重试", temporary = true)
+                            return@launch
+                        }
+                    }
+                    val profile = withTimeoutOrNull(3_000) { repo.fetchUserProfile(info.uid) }
                     ensureActive()
                     val name = profile?.nickname?.takeIf { it.isNotBlank() } ?: info.name
                     val avatar = profile?.avatar?.let { it.medium ?: it.large ?: it.small }
@@ -475,15 +568,19 @@ class ChatViewModel @Inject constructor(
                         ))
                         draftOwner = info.uid
                     }
-                    repo.setAuthToken(requireNotNull(token))
+                    recovery.reset()
                     sessionHintPrefs.edit().putBoolean("had_session", true).apply()
                     session = info.copy(name = name, avatar = avatar)
-                    timeout?.cancel()
+                    repo.connect(info.uid, name, avatar, verified)
+                    ignoreList?.let(repo::setSiteIgnoreList)
+                    ignoreList = null
+                    probing = false
+                    navigate(null)
                     showLogin = false
                     sendStatus = null
                     returnedToken = null
-                    repo.connect(info.uid, name, avatar)
                     repo.alerts.activate(info.uid)
+                    refreshRealtime()
                     registerPush()
                 }
             }
@@ -502,7 +599,7 @@ class ChatViewModel @Inject constructor(
         navigate(HOME)
     }
 
-    fun onIgnoreUsers(list: List<String>) = repo.setSiteIgnoreList(list)
+    fun onIgnoreUsers(list: List<String>) { ignoreList = list }
 
     private fun clearDraft() {
         stopTyping()
@@ -521,7 +618,7 @@ class ChatViewModel @Inject constructor(
     fun logout() {
         repo.listen.setJoined(false)
         clearDraft()
-        repo.setAuthToken(null)
+        repo.forgetToken()
         sessionHintPrefs.edit().putBoolean("had_session", false).apply()
         showAccount = false
         failLogin("正在退出登录…")
@@ -604,6 +701,12 @@ class ChatViewModel @Inject constructor(
     var uploading by mutableStateOf(false)
         private set
 
+    fun cancelUpload() {
+        if (!uploading) return
+        uploadJob?.cancel()
+        sendStatus = "已取消上传"
+    }
+
     /** Upload picked images and insert an [img] tag per success. */
     fun attachImages(uris: List<Uri>) {
         if (!authReady || uris.isEmpty() || uploading) return
@@ -622,6 +725,9 @@ class ChatViewModel @Inject constructor(
                     }
                 }
                 sendStatus = null
+            } catch (e: Exception) {
+                ensureActive()
+                sendStatus = "无法读取附件，请重新选择"
             } finally {
                 uploading = false
             }
@@ -643,6 +749,9 @@ class ChatViewModel @Inject constructor(
                 } else {
                     sendStatus = "上传失败 · ${res.error}"
                 }
+            } catch (e: Exception) {
+                ensureActive()
+                sendStatus = "无法读取附件，请重新选择"
             } finally {
                 uploading = false
             }
@@ -659,7 +768,7 @@ class ChatViewModel @Inject constructor(
             try {
                 sendStatus = "正在上传文件…"
                 val name = withContext(Dispatchers.IO) { displayName(uri) } ?: "file"
-                val mime = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
+                val mime = withContext(Dispatchers.IO) { appContext.contentResolver.getType(uri) } ?: "application/octet-stream"
                 val res: UploadResult
                 val tag: String
                 if (mime.startsWith("image/")) {
@@ -667,7 +776,7 @@ class ChatViewModel @Inject constructor(
                     tag = res.url?.let { "[img]$it[/img]" }.orEmpty()
                 } else {
                     val size = withContext(Dispatchers.IO) { contentLength(uri) }
-                    res = if (size > MAX_FILE_BYTES) UploadResult(error = "Too large (max 200MB)")
+                    res = if (size > MAX_FILE_BYTES) UploadResult(error = "文件不能超过 200 MB")
                     else repo.uploadFile(uriRequestBody(uri, mime, size), name)
                     tag = res.url?.let {
                         when {
@@ -684,6 +793,9 @@ class ChatViewModel @Inject constructor(
                 } else {
                     sendStatus = "上传失败 · ${res.error}"
                 }
+            } catch (e: Exception) {
+                ensureActive()
+                sendStatus = "无法读取附件，请重新选择"
             } finally {
                 uploading = false
             }
@@ -714,6 +826,7 @@ class ChatViewModel @Inject constructor(
 
     private val voiceRecorder = VoiceRecorder(appContext)
     private var voiceTicker: Job? = null
+    private var voiceUpload: Job? = null
 
     var recordingVoice by mutableStateOf(false)
         private set
@@ -756,7 +869,7 @@ class ChatViewModel @Inject constructor(
         }
         val draft = VoiceDraft(file, recordSeconds.coerceAtLeast(1))
         voiceDraft = draft
-        viewModelScope.launch {
+        voiceUpload = viewModelScope.launch {
             sendStatus = "正在上传语音…"
             val res = repo.uploadFile(file.asRequestBody("audio/mp4".toMediaType()), file.name)
             if (voiceDraft?.file == file) { // still the current draft
@@ -776,6 +889,11 @@ class ChatViewModel @Inject constructor(
     }
 
     private fun discardVoiceDraft() {
+        if (voiceUpload?.isActive == true) {
+            voiceUpload?.cancel()
+            sendStatus = null
+        }
+        voiceUpload = null
         voiceDraft?.file?.delete()
         voiceDraft = null
     }
@@ -784,7 +902,7 @@ class ChatViewModel @Inject constructor(
         val resolver = appContext.contentResolver
         val mime = resolver.getType(uri) ?: "image/jpeg"
         val size = contentLength(uri)
-        if (size > MAX_IMAGE_BYTES) return@withContext UploadResult(error = "Too large (max 50MB)")
+        if (size > MAX_IMAGE_BYTES) return@withContext UploadResult(error = "图片不能超过 50 MB")
         val ext = when (mime) {
             "image/png" -> "png"
             "image/gif" -> "gif"
@@ -794,7 +912,7 @@ class ChatViewModel @Inject constructor(
             "image/heif" -> "heif"
             else -> "jpg"
         }
-        repo.uploadImage(uriRequestBody(uri, mime, size), "image-${System.currentTimeMillis()}.$ext")
+        repo.uploadImage(uriRequestBody(uri, mime, size, MAX_IMAGE_BYTES.toLong()), "image-${System.currentTimeMillis()}.$ext")
     }
 
     /** Declared size of a content Uri, or -1 when the provider doesn't say. */
@@ -804,32 +922,9 @@ class ChatViewModel @Inject constructor(
             ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L }
     }.getOrNull() ?: -1L
 
-    /** Streams the Uri into the request on write, so a 200MB pick never sits on the
-     *  heap. Opened per attempt, which also keeps OkHttp retries safe. */
-    private fun uriRequestBody(uri: Uri, mime: String, size: Long,
+    private fun uriRequestBody(uri: Uri, mime: String, size: Long, limit: Long = MAX_FILE_BYTES.toLong(),
         progress: ((Int) -> Unit)? = null): RequestBody =
-        object : RequestBody() {
-            override fun contentType() = mime.toMediaType()
-            override fun contentLength() = size
-            override fun writeTo(sink: BufferedSink) {
-                val input = appContext.contentResolver.openInputStream(uri)
-                    ?: throw IOException("Could not read file")
-                input.source().use { source ->
-                    if (progress == null || size <= 0) sink.writeAll(source)
-                    else {
-                        val buffer = okio.Buffer()
-                        var written = 0L
-                        while (true) {
-                            val count = source.read(buffer, 64 * 1024L)
-                            if (count < 0) break
-                            sink.write(buffer, count)
-                            written += count
-                            progress((written * 100 / size).toInt().coerceIn(0, 100))
-                        }
-                    }
-                }
-            }
-        }
+        UploadBody(mime, size, limit, progress) { appContext.contentResolver.openInputStream(uri) }
 
     // ---- Mention autocomplete (MentionCompleter.tsx parity) ----
 
@@ -974,13 +1069,19 @@ class ChatViewModel @Inject constructor(
     private var backgroundSince = 0L
 
     fun setForeground(active: Boolean) {
+        foreground = active
         repo.setForeground(active)
+        recovery.update(active, !offline.value)
         val now = android.os.SystemClock.elapsedRealtime()
         if (!active) {
+            if (preparing != null) cancelPreparation()
             saveDraft()
             backgroundSince = now
         } else if (backgroundSince != 0L) {
             if (now - backgroundSince >= 300_000 && session != null && !sending && !offline.value) {
+                uploadJob?.cancel()
+                roomUpload.cancel()
+                if (voiceUpload?.isActive == true) cancelVoiceRecording()
                 session = null
                 repo.connect(0)
                 beginLogin(silent = true)
@@ -1044,16 +1145,16 @@ class ChatViewModel @Inject constructor(
     }
 
     /**
-     * Called right before the WebView fires the in-page fetch. Returns the full
+     * Capture the draft before loading the posting page. Prepare the full
      * outgoing body: replies are `[quote=<id>][/quote]<text>` (sendMessage.ts parity).
      */
-    internal fun beginSend(text: String): PendingPost? {
-        val uid = session?.uid ?: return null
-        if (sending || uploading || editing != null) return null
+    internal fun beginSend(text: String) {
+        val uid = session?.uid ?: return
+        if (sending || uploading || editing != null) return
         if (offline.value) {
             saveDraft()
             noteSend("网络不可用，联网后请再次点击发送")
-            return null
+            return
         }
         stopTyping()
         val content = transformMentions(text)
@@ -1075,20 +1176,79 @@ class ChatViewModel @Inject constructor(
         if (previous != null && previous.samePost(uid, body)) {
             possibleEcho = messageWindow.value.visible.lastOrNull(previous::matches)?.id ?: possibleEcho
             resend = post
-            return null
+            return
         }
-        return dispatch(post)
+        prepare(post)
     }
 
     internal fun dismissResend() { resend = null }
 
-    internal fun confirmResend(): PendingPost? {
-        val post = resend ?: return null
+    internal fun confirmResend() {
+        val post = resend ?: return
         resend = null
-        if (pending != null || session?.uid != post.uid || editing != null || uploading ||
-            post.draft != composerValue.text || replyTo?.id != post.replyId || voiceDraft != post.voice) return null
+        if (sending || session?.uid != post.uid || editing != null || uploading ||
+            post.draft != composerValue.text || replyTo?.id != post.replyId || voiceDraft != post.voice) return
         if (offline.value) {
             noteSend("网络不可用，联网后请再次点击发送")
+            return
+        }
+        prepare(post)
+    }
+
+    private fun prepare(post: PendingPost) {
+        preparation.begin(post)
+        saveDraft()
+        sendStatus = "正在准备发送…"
+        postTimeout = viewModelScope.launch {
+            delay(15_000)
+            if (preparing === post) cancelPreparation()
+        }
+        if (useBrowser) return
+        viewModelScope.launch {
+            // Interactive login may not have a native homepage snapshot yet.
+            val context = postingContext ?: (bangumi.probe() as? SiteProbe.Candidate)?.posting
+            if (preparing !== post) return@launch
+            if (context != null && context.uid != post.uid) {
+                failLogin("发帖账号已变更，请重新登录")
+                return@launch
+            }
+            val request = context?.let { bangumi.preparePost(it, post.uid, post.body) }
+            if (preparing !== post) return@launch
+            if (request == null) {
+                // No POST attempted. Only this path may fall back automatically.
+                postingContext = null
+                useBrowser = true
+                log("Post: preparing browser")
+                return@launch
+            }
+            postingContext = context
+            val sent = takePreparedPost(post) ?: return@launch
+            log("Post: native HTTP")
+            val receipt = bangumi.post(request)
+            if (sent != pending && sent != uncertain) return@launch
+            if (receipt != PostReceipt.SENT) {
+                postingContext = null
+                useBrowser = true // applies only to the next explicit send
+            }
+            finishPost(sent, receipt)
+        }
+    }
+
+    internal fun cancelPreparation() {
+        if (preparing == null) return
+        preparation.cancel()
+        postTimeout?.cancel()
+        sendStatus = "尚未发送，草稿已保留"
+    }
+
+    /** Consume exactly once, even if the Activity or browser is recreated. */
+    internal fun takePreparedPost(expected: PendingPost): PendingPost? {
+        if (preparing !== expected) return null
+        postTimeout?.cancel()
+        val post = preparation.take(expected, session?.uid, foreground, !offline.value, composerValue.text,
+            replyTo?.id, voiceDraft, editing != null || uploading)
+        if (post == null) {
+            sendStatus = "尚未发送，草稿已保留"
             return null
         }
         return dispatch(post.copy(delivery = post.delivery.copy(
@@ -1141,32 +1301,42 @@ class ChatViewModel @Inject constructor(
             val post = pending ?: uncertain ?: return@launch
             val obj = runCatching { AppJson.parseToJsonElement(json).jsonObject }.getOrNull()
             if ((obj?.get("id") as? JsonPrimitive)?.content != post.id) return@launch
-            postTimeout?.cancel()
-            val result = (obj["result"] as? JsonPrimitive)?.content
-            if (result !in setOf("sent", "expired", "rejected")) {
-                if (pending == post) checkDelivery(post)
-                return@launch
+            val result = when ((obj["result"] as? JsonPrimitive)?.content) {
+                "sent" -> PostReceipt.SENT
+                "expired" -> PostReceipt.EXPIRED
+                "rejected" -> PostReceipt.REJECTED
+                else -> PostReceipt.UNKNOWN
             }
-            checkJob?.cancel()
-            verifying = false
-            pending = null
-            uncertain = null
-            resend = null
-            possibleEcho = null
-            drafts.edit().remove("delivery_${post.uid}").apply()
-            when (result) {
-                "sent" -> {
-                    if (composerValue.text == post.draft && editing == null) setComposer("")
-                    if (beforeEdit?.text == post.draft) beforeEdit = TextFieldValue("")
-                    if (post.replyId != null && replyTo?.id == post.replyId) cancelReply()
-                    if (post.voice != null && voiceDraft == post.voice) discardVoiceDraft()
-                    saveDraft()
-                    sendStatus = null
-                    confirmLoop(post, 6)
-                }
-                "expired" -> failLogin("登录已失效，请重新登录后检查消息")
-                "rejected" -> sendStatus = "Bangumi 拒绝了消息，草稿已保留"
+            finishPost(post, result)
+        }
+    }
+
+    private suspend fun finishPost(post: PendingPost, result: PostReceipt) {
+        postTimeout?.cancel()
+        if (result == PostReceipt.UNKNOWN) {
+            if (pending == post) checkDelivery(post)
+            return
+        }
+        checkJob?.cancel()
+        verifying = false
+        pending = null
+        uncertain = null
+        resend = null
+        possibleEcho = null
+        drafts.edit().remove("delivery_${post.uid}").apply()
+        when (result) {
+            PostReceipt.SENT -> {
+                if (composerValue.text == post.draft && editing == null) setComposer("")
+                if (beforeEdit?.text == post.draft) beforeEdit = TextFieldValue("")
+                if (post.replyId != null && replyTo?.id == post.replyId) cancelReply()
+                if (post.voice != null && voiceDraft == post.voice) discardVoiceDraft()
+                saveDraft()
+                sendStatus = null
+                confirmLoop(post, 6)
             }
+            PostReceipt.EXPIRED -> failLogin("登录已失效，请重新登录后检查消息")
+            PostReceipt.REJECTED -> sendStatus = "Bangumi 拒绝了消息，草稿已保留"
+            PostReceipt.UNKNOWN -> Unit
         }
     }
 

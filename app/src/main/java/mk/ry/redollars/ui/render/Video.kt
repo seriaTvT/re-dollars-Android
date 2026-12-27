@@ -60,6 +60,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import mk.ry.redollars.net.Config
 import java.io.File
 
@@ -82,15 +84,16 @@ fun VideoBlockView(url: String) {
         runCatching { Uri.parse(url).host }.getOrNull()?.removePrefix("www.") ?: "视频"
     }
 
-    val meta by produceState(metaCache.get(url), url) {
-        if (value == null) {
-            val dir = File(ctx.cacheDir, "vthumb").apply { mkdirs() }
-            value = withContext(Dispatchers.IO) { loadVideoMeta(dir, url) }
-                ?.also { metaCache.put(url, it) }
-        }
+    val m = androidx.compose.runtime.key(url) {
+        produceState(metaCache.get(url), url) {
+            if (value == null) value = withContext(posterDispatcher) {
+                posterLocks[(url.hashCode() and Int.MAX_VALUE) % posterLocks.size].withLock {
+                    metaCache.get(url) ?: loadVideoMeta(File(ctx.cacheDir, "vthumb"), url)
+                        ?.also { metaCache.put(url, it) }
+                }
+            }
+        }.value
     }
-
-    val m = meta
     if (m != null) {
         val ratio = if (m.frame.height > 0) m.frame.width.toFloat() / m.frame.height else 16f / 9f
         Box(
@@ -165,9 +168,16 @@ fun VideoBlockView(url: String) {
     if (open) VideoDialog(url) { open = false }
 }
 
-private class VideoMeta(val frame: ImageBitmap, val durationMs: Long)
+private class VideoMeta(bitmap: Bitmap, val durationMs: Long) {
+    val frame: ImageBitmap = bitmap.asImageBitmap()
+    val bytes = bitmap.allocationByteCount
+}
 
-private val metaCache = LruCache<String, VideoMeta>(48)
+private val posterDispatcher = Dispatchers.IO.limitedParallelism(2)
+private val posterLocks = Array(16) { Mutex() }
+private val metaCache = object : LruCache<String, VideoMeta>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: VideoMeta) = value.bytes
+}
 
 private fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000).coerceAtLeast(0)
@@ -178,13 +188,19 @@ private fun formatDuration(ms: Long): String {
  *  so app restarts don't refetch. Null when the host/container defeats the retriever —
  *  the caller keeps the plain card. */
 private fun loadVideoMeta(dir: File, url: String): VideoMeta? = runCatching {
-    val key = Integer.toHexString(url.hashCode())
+    dir.mkdirs()
+    val key = posterKey(url)
     val jpg = File(dir, "$key.jpg")
     val dur = File(dir, "$key.dur")
     if (jpg.exists()) {
-        BitmapFactory.decodeFile(jpg.absolutePath)?.let { cached ->
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(jpg.absolutePath, options)
+        options.inSampleSize = posterSample(options.outWidth, options.outHeight)
+        options.inJustDecodeBounds = false
+        BitmapFactory.decodeFile(jpg.absolutePath, options)?.let { cached ->
+            jpg.setLastModified(System.currentTimeMillis())
             val durationMs = runCatching { dur.readText().toLong() }.getOrDefault(0L)
-            return@runCatching VideoMeta(cached.asImageBitmap(), durationMs)
+            return@runCatching VideoMeta(cached, durationMs)
         }
     }
     val retriever = MediaMetadataRetriever()
@@ -193,12 +209,21 @@ private fun loadVideoMeta(dir: File, url: String): VideoMeta? = runCatching {
         val durationMs = retriever
             .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull() ?: 0L
-        val frame = retriever.frameAtTime ?: return@runCatching null
+        val frame = if (android.os.Build.VERSION.SDK_INT >= 27) {
+            retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, POSTER_EDGE, POSTER_EDGE)
+        } else {
+            val original = retriever.frameAtTime ?: return@runCatching null
+            val scale = POSTER_EDGE.toFloat() / maxOf(original.width, original.height)
+            if (scale >= 1f) original else Bitmap.createScaledBitmap(original,
+                (original.width * scale).toInt().coerceAtLeast(1),
+                (original.height * scale).toInt().coerceAtLeast(1), true)
+        } ?: return@runCatching null
         runCatching {
             jpg.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 82, it) }
             dur.writeText(durationMs.toString())
+            trimPosters(dir)
         }
-        VideoMeta(frame.asImageBitmap(), durationMs)
+        VideoMeta(frame, durationMs)
     } finally {
         runCatching { retriever.release() }
     }

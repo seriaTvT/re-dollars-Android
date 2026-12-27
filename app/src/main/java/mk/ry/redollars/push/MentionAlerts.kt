@@ -23,6 +23,8 @@ import mk.ry.redollars.ui.render.avatarUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 import android.content.Context
 import android.app.job.JobInfo
@@ -43,7 +45,9 @@ class MentionAlerts @Inject constructor(
     private val jobs = context.getSystemService(JobScheduler::class.java)
     private val manager = context.getSystemService(NotificationManager::class.java)
     val account get() = prefs.getLong("owner", 0L)
-    val realtime get() = prefs.getBoolean("live", false)
+    private val choice = MutableStateFlow(LiveReminder(account, prefs.getBoolean("live", false)))
+    internal val preference = choice.asStateFlow()
+    private var verifiedUid: Long? = null
 
     fun enabled() = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
         manager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
@@ -51,34 +55,52 @@ class MentionAlerts @Inject constructor(
     private fun visible() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
 
     @Synchronized fun activate(uid: Long) {
+        val next = choice.value.forAccount(uid)
         if (account != uid) {
             clear()
             prefs.edit().putLong("owner", uid).putLong("since", System.currentTimeMillis() / 1000).apply()
         }
+        choice.value = next
+        verifiedUid = uid
         ensureChannel()
         if (jobs.getPendingJob(JOB) == null) {
             jobs.schedule(JobInfo.Builder(JOB, ComponentName(context, MentionJob::class.java))
                 .setPeriodic(15 * 60_000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setPersisted(true).build())
         }
-        if (realtime && enabled()) startLive()
     }
 
-    fun startLive() {
-        if (account <= 0 || !enabled()) return
-        runCatching {
-            context.startForegroundService(Intent(context, MentionService::class.java))
-            prefs.edit().putBoolean("live", true).apply()
-        }.onFailure { prefs.edit().putBoolean("live", false).apply() }
+    @Synchronized fun setRequested(requested: Boolean) {
+        if (requested && (account <= 0 || account != verifiedUid)) return
+        prefs.edit().putBoolean("live", requested).apply()
+        choice.value = choice.value.copy(requested = requested)
+        if (!requested) stopService()
     }
 
-    fun stopLive() {
-        prefs.edit().putBoolean("live", false).apply()
+    @Synchronized fun canRunLive() = choice.value.canRun(verifiedUid, enabled())
+
+    /** Only start from a visible, authenticated activity. Never clear a choice on OS denial. */
+    @Synchronized fun reconcileLive(uid: Long, running: Boolean, foreground: Boolean) {
+        if (uid != verifiedUid) return
+        if (!canRunLive()) {
+            if (running) stopService()
+        } else if (foreground && !running) {
+            runCatching { context.startForegroundService(Intent(context, MentionService::class.java)) }
+        }
+    }
+
+    private fun stopService() {
         context.stopService(Intent(context, MentionService::class.java))
     }
 
+    @Synchronized fun pauseLive() {
+        verifiedUid = null
+        stopService()
+    }
+
     @Synchronized fun clear() {
-        stopLive()
+        pauseLive()
+        choice.value = LiveReminder(0, false)
         jobs.cancel(JOB)
         clearDisplayed()
         prefs.edit().clear().apply()

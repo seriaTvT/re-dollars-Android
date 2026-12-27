@@ -11,8 +11,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 
+internal const val SEARCH_LIMIT = 20
+
 /** Read-only backend REST calls (no auth needed). */
 class RestApi(private val client: OkHttpClient) {
+
+    private val authClient = client.newBuilder()
+        .followRedirects(false).followSslRedirects(false)
+        .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
 
     private val jsonMedia = "application/json".toMediaType()
 
@@ -83,16 +89,15 @@ class RestApi(private val client: OkHttpClient) {
     }
 
     /** GET /api/v1/auth/me — validate a backend Bearer token, returning its user. */
-    suspend fun authMe(token: String, expectedUid: Long): AuthCheck = withContext(Dispatchers.IO) {
+    suspend fun authMe(token: String, expectedUid: Long): AuthCheck {
         val req = Request.Builder()
             .url("${Config.BACKEND_API_URL}/auth/me")
             .header("User-Agent", Config.USER_AGENT)
             .header("Authorization", "Bearer $token")
-            .get()
+            .header("Cache-Control", "no-store")
             .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            return@withContext checkIdentity(res.code, body, expectedUid)
+        return authClient.newCall(req).readAsync { res ->
+            checkIdentity(res.code, res.body.string(), expectedUid)
         }
     }
 
@@ -120,19 +125,9 @@ class RestApi(private val client: OkHttpClient) {
     }
 
     /** GET /api/v1/notifications?uid= — unread mention/reply notifications, newest first. */
-    suspend fun fetchNotifications(uid: Long): List<NotificationItem> = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${Config.BACKEND_API_URL}/notifications?uid=$uid")
-            .header("User-Agent", Config.USER_AGENT)
-            .get()
-            .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
-            runCatching { AppJson.decodeFromString<NotificationsResponse>(body) }.getOrNull()
-                ?.takeIf { it.status }?.notifications?.map { it.toItem() } ?: emptyList()
-        }
-    }
+    suspend fun fetchNotifications(uid: Long): List<NotificationItem>? =
+        page<NotificationsResponse>("notifications?uid=$uid")?.takeIf { it.status }
+            ?.notifications?.map { it.toItem() }
 
     /** POST /api/v1/notifications/:id/read {uid} */
     suspend fun markNotificationRead(id: Long, uid: Long): Boolean = withContext(Dispatchers.IO) {
@@ -155,53 +150,34 @@ class RestApi(private val client: OkHttpClient) {
     }
 
     /** GET /api/v1/search?q=&offset=&limit= — full-text search, newest first. */
-    suspend fun searchMessages(query: String, offset: Int, limit: Int = 20): List<MessageDto> =
-        withContext(Dispatchers.IO) {
-            val q = java.net.URLEncoder.encode(query, "UTF-8")
-            val req = Request.Builder()
-                .url("${Config.BACKEND_API_URL}/search?q=$q&offset=$offset&limit=$limit")
-                .header("User-Agent", Config.USER_AGENT)
-                .get()
-                .build()
-            client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
-                runCatching { AppJson.decodeFromString<SearchResponse>(body) }.getOrNull()
-                    ?.takeIf { it.status }?.results ?: emptyList()
-            }
-        }
+    suspend fun searchMessages(query: String, offset: Int, limit: Int = SEARCH_LIMIT): List<MessageDto>? {
+        val q = java.net.URLEncoder.encode(query, "UTF-8")
+        return page<SearchResponse>("search?q=$q&offset=$offset&limit=$limit")
+            ?.takeIf { it.status }?.results
+    }
 
-    /** GET /api/v1/gallery?offset=&limit= — media wall page. */
     suspend fun fetchGallery(offset: Int, limit: Int = 40): GalleryResponse? =
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url("${Config.BACKEND_API_URL}/gallery?offset=$offset&limit=$limit")
-                .header("User-Agent", Config.USER_AGENT)
-                .get()
-                .build()
-            client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful || body.isBlank()) return@withContext null
-                runCatching { AppJson.decodeFromString<GalleryResponse>(body) }.getOrNull()
-                    ?.takeIf { it.status }
+        page<GalleryResponse>("gallery?offset=$offset&limit=$limit")?.takeIf { it.status }
+
+    private suspend inline fun <reified T> page(path: String): T? {
+        val request = Request.Builder().url("${Config.BACKEND_API_URL}/$path")
+            .header("User-Agent", Config.USER_AGENT).build()
+        return try {
+            client.newCall(request).readAsync { response ->
+                if (!response.isSuccessful) null else {
+                    val body = response.body.string()
+                    runCatching { AppJson.decodeFromString<T>(body) }.getOrNull()
+                }
             }
+        } catch (_: java.io.IOException) {
+            null
         }
+    }
 
     /** GET /api/v1/favorites?uid= — saved sticker URLs. Null on failure (vs empty list)
      *  so callers can keep their local cache. */
-    suspend fun fetchFavorites(uid: Long): List<String>? = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${Config.BACKEND_API_URL}/favorites?uid=$uid")
-            .header("User-Agent", Config.USER_AGENT)
-            .get()
-            .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext null
-            runCatching { AppJson.decodeFromString<FavoritesResponse>(body) }.getOrNull()
-                ?.takeIf { it.status }?.data
-        }
-    }
+    suspend fun fetchFavorites(uid: Long): List<String>? =
+        page<FavoritesResponse>("favorites?uid=$uid")?.takeIf { it.status }?.data
 
     /** POST /api/v1/favorites/add {user_id, image_url} */
     suspend fun addFavorite(uid: Long, url: String): Boolean = favoritePost("add", uid, url)
@@ -225,35 +201,15 @@ class RestApi(private val client: OkHttpClient) {
 
     /** GET /api/v1/users/search?q=&exact=true&limit= — mention autocomplete (matches
      *  nickname or username substring; same params as the userscript's completer). */
-    suspend fun searchUsers(query: String, limit: Int = 8): List<UserSearchDto> = withContext(Dispatchers.IO) {
+    suspend fun searchUsers(query: String, limit: Int = 8): List<UserSearchDto> {
         val q = java.net.URLEncoder.encode(query, "UTF-8")
-        val req = Request.Builder()
-            .url("${Config.BACKEND_API_URL}/users/search?q=$q&exact=true&limit=$limit")
-            .header("User-Agent", Config.USER_AGENT)
-            .get()
-            .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
-            runCatching { AppJson.decodeFromString<UserSearchResponse>(body) }.getOrNull()
-                ?.takeIf { it.status }?.data ?: emptyList()
-        }
+        return page<UserSearchResponse>("users/search?q=$q&exact=true&limit=$limit")
+            ?.takeIf { it.status }?.data.orEmpty()
     }
 
     /** GET /api/v1/users/:id — resolve the true display nickname + avatar for a uid. */
-    suspend fun getUser(uid: Long): UserProfileDto? = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${Config.BACKEND_API_URL}/users/$uid")
-            .header("User-Agent", Config.USER_AGENT)
-            .get()
-            .build()
-        client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful || body.isBlank()) return@withContext null
-            runCatching { AppJson.decodeFromString<UserLookupResponse>(body) }.getOrNull()
-                ?.takeIf { it.status }?.data
-        }
-    }
+    suspend fun getUser(uid: Long): UserProfileDto? =
+        page<UserLookupResponse>("users/$uid")?.takeIf { it.status }?.data
 
     /** GET /api/v1/messages/status?since_db_id= */
     suspend fun status(sinceDbId: Long = 0): MessageStatus? = withContext(Dispatchers.IO) {

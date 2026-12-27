@@ -53,9 +53,11 @@ import mk.ry.redollars.ui.render.LocalImageViewer
 @Composable
 fun GallerySheet(
     fetch: suspend (Int) -> GalleryResponse?,
+    blocked: Set<Long>,
     onDismiss: () -> Unit,
 ) {
-    var items by remember { mutableStateOf<List<GalleryItemDto>>(emptyList()) }
+    var raw by remember { mutableStateOf<List<GalleryItemDto>>(emptyList()) }
+    val items = remember(raw, blocked) { raw.filter { it.uid !in blocked && it.url.isNotBlank() } }
     var hasMore by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -69,9 +71,9 @@ fun GallerySheet(
         failed = false
         scope.launch {
             try {
-                val page = fetch(items.size)
+                val page = fetch(raw.size)
                 if (page != null) {
-                    items = items + page.items
+                    raw = raw + page.items
                     hasMore = page.hasMore && page.items.isNotEmpty()
                 } else {
                     failed = true

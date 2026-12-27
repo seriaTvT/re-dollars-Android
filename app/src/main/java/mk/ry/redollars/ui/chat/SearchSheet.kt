@@ -29,10 +29,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,48 +44,38 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.ui.render.avatarUrl
 import mk.ry.redollars.ui.render.MessagePreview
-
-private const val PAGE = 20
 
 /** Full-text message search over the backend /search endpoint (SearchPanel.tsx). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchSheet(
-    search: suspend (String, Int) -> List<MessageDto>,
+    search: suspend (String, Int) -> List<MessageDto>?,
+    blocked: Set<Long>,
     onOpen: (Long) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<MessageDto>>(emptyList()) }
-    var lastQuery by remember { mutableStateOf("") }
-    var offset by remember { mutableIntStateOf(0) }
-    var exhausted by remember { mutableStateOf(false) }
-    var searching by remember { mutableStateOf(false) }
-    var searched by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val term = query.trim()
+    var state by remember(term) { mutableStateOf(SearchResults()) }
+    var request by remember(term) { mutableStateOf<Int?>(null) }
+    val searching = request != null
+    val results = remember(state, blocked) { state.visible(blocked) }
+    val list = rememberLazyListState()
+    LaunchedEffect(term, request) {
+        val from = request ?: return@LaunchedEffect
+        val page = search(term, from)
+        ensureActive()
+        state = state.receive(from, page)
+        if (from == 0 && page != null) list.requestScrollToItem(0)
+        request = null
+    }
 
-    fun runSearch(reset: Boolean) {
-        val q = query.trim()
-        if (searching || q.isEmpty()) return
-        scope.launch {
-            searching = true
-            try {
-                val from = if (reset) 0 else offset
-                val page = search(q, from)
-                if (q != query.trim()) return@launch
-                lastQuery = q
-                results = (if (reset) page else results + page).distinctBy { it.id }
-                offset = from + page.size
-                exhausted = page.size < PAGE
-                searched = true
-            } finally {
-                searching = false
-            }
-        }
+    fun runSearch() {
+        if (!searching && term.isNotEmpty()) request = 0
     }
 
     ModalBottomSheet(
@@ -95,44 +85,42 @@ fun SearchSheet(
         Column(Modifier.fillMaxHeight(0.88f).padding(horizontal = 16.dp)) {
             OutlinedTextField(
                 value = query,
-                onValueChange = {
-                    query = it
-                    if (it.trim() != lastQuery) {
-                        results = emptyList()
-                        searched = false
-                    }
-                },
+                onValueChange = { query = it },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("搜索聊天记录…") },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { runSearch(true) }),
+                keyboardActions = KeyboardActions(onSearch = { runSearch() }),
                 trailingIcon = {
                     if (searching) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     } else {
-                        IconButton(onClick = { runSearch(true) }) {
+                        IconButton(onClick = { runSearch() }) {
                             Icon(Icons.Filled.Search, contentDescription = "搜索")
                         }
                     }
                 },
             )
-            LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp), state = list) {
                 items(results, key = { it.id }) { m -> SearchResultRow(m) { onOpen(m.id) } }
-                if (results.isNotEmpty() && !exhausted) {
+                if (state.retryOffset != null || state.more) {
                     item(key = "more") {
                         Box(
                             Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TextButton(onClick = { runSearch(false) }, enabled = !searching) {
-                                Text(if (searching) "加载中…" else "加载更多")
+                            TextButton(onClick = { request = state.retryOffset ?: state.offset }, enabled = !searching) {
+                                Text(when {
+                                    searching -> "加载中…"
+                                    state.retryOffset != null -> "加载失败，点击重试"
+                                    else -> "加载更多"
+                                })
                             }
                         }
                     }
                 }
-                if (searched && results.isEmpty() && !searching) {
+                if (results.isEmpty() && !searching && state.retryOffset == null && state.searched && !state.more) {
                     item(key = "empty") {
                         Box(
                             Modifier.fillMaxWidth().padding(vertical = 32.dp),

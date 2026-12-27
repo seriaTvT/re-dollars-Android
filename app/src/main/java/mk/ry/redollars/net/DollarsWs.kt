@@ -35,7 +35,7 @@ sealed interface WsEvent {
     data class ReactionRemove(val messageId: Long, val userId: Long, val emoji: String) : WsEvent
     data class MessageDeleted(val messageId: Long) : WsEvent
     data class MessageEdited(val message: MessageDto) : WsEvent
-    data class Notification(val item: NotificationItem) : WsEvent
+    data class Notification(val owner: Long, val item: NotificationItem) : WsEvent
     /** Online-state answers/pushes for subscribed uids (presence_result / _update). */
     data class Presence(val users: List<Pair<Long, Boolean>>) : WsEvent
     data class Log(val line: String) : WsEvent
@@ -301,7 +301,9 @@ class DollarsWs(
                     val dto = runCatching {
                         AppJson.decodeFromJsonElement(NotificationWsDto.serializer(), payload)
                     }.getOrNull() ?: return
-                    onEvent(WsEvent.Notification(dto.toItem()))
+                    synchronized(this@DollarsWs) {
+                        if (webSocket === currentSocket) onEvent(WsEvent.Notification(uid, dto.toItem()))
+                    }
                 }
 
                 "message_delete" -> {

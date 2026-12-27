@@ -15,14 +15,14 @@ posting goes directly to Bangumi using your logged-in session, the same way the
 - Replies (quote), reactions, edit/delete for your own messages
 - BBCode rendering: text styles, links, `[user]` mentions, `[quote]`, `[img]`/`[video]`/`[audio]`, `[code]`, `[mask]` spoilers, smilies, and BMO emoji
 - Image lightbox, media gallery, in-app search
-- [Listen together](LISTEN_TOGETHER.md) with a shared queue, history, native audio playback and a foreground YouTube player
+- Listen together with a shared queue, history, native audio playback and a foreground YouTube player
 - Presence (online count, typing indicators), push notifications (FCM), voice message recording
 - Per-user blocking, account sheet, Material 3 theming with dynamic color and light/dark support
 
 ## Requirements
 
 - Android Studio (current stable)
-- JDK 17
+- JDK 21 for Gradle (JVM target 17)
 - Android SDK: minSdk 26, targetSdk 36, compileSdk 37
 
 ## Setup
@@ -57,8 +57,10 @@ The bell inside the app shows the longer unread list.
 For lower latency, enable **外观与账号 → 后台实时提醒**. This keeps the existing socket
 alive while chat is hidden and displays a persistent notification with a stop action.
 It costs more battery. If the service is killed, periodic checks remain scheduled and
-the live option is restored at the next verified login. Force-stopping the app interrupts
-delivery. The service declares a special-use foreground service subtype for distribution
+the live option is restored when the same verified account returns to the foreground.
+Temporary login failures or unavailable notification permissions pause the service
+without clearing the preference. Turning it off explicitly or signing out clears it.
+Force-stopping the app interrupts delivery. The service declares a special-use foreground service subtype for distribution
 review. FCM, socket events and periodic checks share a per-account deduplication list.
 Logout cancels the local job, service and alerts and attempts server token removal.
 
@@ -68,11 +70,31 @@ Reading is public. Sign-in requires both a Bangumi browser session and a backend
 JWT from [rymk-auth](https://auth.ry.mk). The composer unlocks only after the
 Bangumi homepage and the backend identity check agree on the same positive UID.
 Cancelling authorization returns to guest mode. A network error preserves the
-saved credential for retry without granting access.
+saved credential for retry without granting access. Silent recovery retries transient
+failures after 2 and 8 seconds while online in the foreground. After both retries,
+choose to retry recovery or sign in again. Explicit rejection and account mismatch
+do not trigger automatic retries.
+
+The app encrypts its backend bearer token and its copy of the push registration
+token with separate Android Keystore keys. Upgrading replaces each legacy plaintext
+entry after successful encryption. If the keystore is temporarily unavailable,
+the app retries later and does not save new credentials in plaintext. A missing
+or unreadable saved token can require sign-in again.
+
+Sticker favorites and block lists have separate caches per account. Legacy shared
+entries are imported only for the last recorded reminder owner after verification.
+If no owner was recorded, those entries remain local and unassigned.
 
 The first frame does not wait for login or message history. Returning users are
-verified in the background. Posts run on the Bangumi origin with the current
-formhash. If the receipt is missing, the app keeps the draft and checks recent
+verified with a background request to the Bangumi homepage using the system cookie
+store. The app does not persist a second copy of the cookies or forward them on
+redirects. Unrecognized pages fall back to browser verification.
+
+Sending uses a one-shot HTTP POST to Bangumi with the verified account's formhash
+and matching cookies. If the native request cannot be prepared, the app can load
+a separate offscreen Bangumi page for same-origin posting. This page expires after
+90 seconds of inactivity. Leaving the app before dispatch cancels preparation and
+keeps the draft. The app never automatically replays an attempted POST. If the receipt is missing, the app keeps the draft and checks recent
 messages for a matching sender, body, timestamp and ID. A match can be opened
 for review. Retrying the last unconfirmed post requires explicit confirmation,
 including after a restart. Offline drafts are never sent automatically.

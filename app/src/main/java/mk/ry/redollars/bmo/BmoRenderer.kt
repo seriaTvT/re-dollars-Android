@@ -48,7 +48,9 @@ class BmoRenderer @Inject constructor(
 
     private val renders = LruCache<String, ImageBitmap>(256)
     private val inFlight = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
-    private val parts = ConcurrentHashMap<String, Bitmap>()
+    private val parts = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
 
     @Volatile private var table: List<BmoCodec.Meta>? = null
     private val tableMutex = Mutex()
@@ -78,10 +80,11 @@ class BmoRenderer @Inject constructor(
         val paint = Paint().apply { isFilterBitmap = false }
         val full = RectF(-SIZE / 2f, -SIZE / 2f, SIZE / 2f, SIZE / 2f)
 
+        val temp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val tc = Canvas(temp)
         for (item in items) {
             val part = loadPart(item.meta.src) ?: return null
-            val temp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-            val tc = Canvas(temp)
+            temp.eraseColor(android.graphics.Color.TRANSPARENT)
             tc.save()
             tc.translate(SIZE / 2f + item.dx, SIZE / 2f + item.dy)
             if (item.rotation != 0f) tc.rotate(item.rotation)
@@ -127,7 +130,7 @@ class BmoRenderer @Inject constructor(
                 ?.also { runCatching { file.writeBytes(it) } }
             ?: return null
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        parts[src] = bmp
+        parts.put(src, bmp)
         return bmp
     }
 

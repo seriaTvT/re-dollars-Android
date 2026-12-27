@@ -1,7 +1,6 @@
 package mk.ry.redollars.net
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -41,7 +40,7 @@ class UploadApi(base: OkHttpClient) {
         filePart: RequestBody,
         fileName: String,
         token: String?,
-    ): UploadResult = withContext(Dispatchers.IO) {
+    ): UploadResult {
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(field, fileName, filePart)
@@ -52,9 +51,9 @@ class UploadApi(base: OkHttpClient) {
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .post(body)
             .build()
-        runCatching {
-            client.newCall(req).execute().use { res ->
-                val text = res.body?.string().orEmpty()
+        return try {
+            client.newCall(req).readAsync { res ->
+                val text = res.body.string()
                 val json = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
                 val statusFalse = ((json as? JsonObject)?.get("status") as? JsonPrimitive)?.contentOrNull == "false"
                 val url = json?.let { findUploadUrl(it) }
@@ -64,7 +63,11 @@ class UploadApi(base: OkHttpClient) {
                     else -> UploadResult(url = absolute(url))
                 }
             }
-        }.getOrElse { UploadResult(error = it.message ?: "Network error") }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            UploadResult(error = e.message ?: "网络错误")
+        }
     }
 
     /** The server answers in a few shapes ({url}, {data:{url}}, {data:{links:{url}}}…);

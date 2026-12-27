@@ -145,7 +145,7 @@ data class NotificationItem(
 @Serializable
 data class NotificationsResponse(
     val status: Boolean = false,
-    val notifications: List<NotificationRestDto> = emptyList(),
+    val notifications: List<NotificationRestDto>,
 )
 
 @Serializable
@@ -251,15 +251,15 @@ data class UserAvatarDto(
 /** GET /search?q= — full-text message search; results are enriched messages. */
 @Serializable
 data class SearchResponse(
-    val status: Boolean = false,
-    val results: List<MessageDto> = emptyList(),
+    val status: Boolean,
+    val results: List<MessageDto>,
 )
 
 /** GET /gallery — media wall of images/videos posted in chat. */
 @Serializable
 data class GalleryResponse(
     val status: Boolean = false,
-    val items: List<GalleryItemDto> = emptyList(),
+    val items: List<GalleryItemDto>,
     val hasMore: Boolean = false,
     val total: Long = 0,
 )

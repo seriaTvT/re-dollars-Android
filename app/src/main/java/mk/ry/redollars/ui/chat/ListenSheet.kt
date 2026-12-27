@@ -498,7 +498,13 @@ private fun AddSong(vm: ChatViewModel, close: () -> Unit) {
             val audio = uri
             if (audio == null) vm.submitLink(input, duration, joinAfter) else vm.orderAudio(audio, input, joinAfter)
         }) { Text(if (uri == null) "加入队列" else "上传并点歌") }
-    }, dismissButton = { TextButton(enabled = !vm.roomBusy, onClick = close) { Text("取消") } })
+    }, dismissButton = {
+        if (progress != null) {
+            TextButton(onClick = vm::cancelRoomUpload) { Text("取消上传") }
+        } else {
+            TextButton(enabled = !vm.roomBusy, onClick = close) { Text("取消") }
+        }
+    })
 }
 
 @Composable

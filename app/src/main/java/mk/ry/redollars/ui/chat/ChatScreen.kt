@@ -178,7 +178,9 @@ fun ChatScreen(
                 uid = vm.session?.uid,
                 sending = vm.sending,
                 uploading = vm.uploading,
-                restoring = vm.restoring,
+                onCancelUpload = vm::cancelUpload,
+                restoring = vm.restoring && !vm.waitingForNetwork,
+                onRetryRecovery = if (vm.recoveryFailed) vm::retryRecovery else null,
                 waitingForNetwork = vm.waitingForNetwork,
                 // Diagnostic statuses (post/edit pipeline, internal ids) only surface
                 // when the debug panel is enabled.
@@ -245,6 +247,7 @@ fun ChatScreen(
     if (showSearch) {
         SearchSheet(
             search = vm::searchMessages,
+            blocked = blocked,
             onOpen = { showSearch = false; vm.pendingJumpId = it },
             onDismiss = { showSearch = false },
         )
@@ -256,7 +259,7 @@ fun ChatScreen(
         })
     }
     if (showGallery) {
-        GallerySheet(fetch = vm::fetchGallery, onDismiss = { showGallery = false })
+        GallerySheet(fetch = vm::fetchGallery, blocked = blocked, onDismiss = { showGallery = false })
     }
     if (showBlockManager) {
         val localBlocked by vm.localBlockedUsers.collectAsState()
@@ -274,9 +277,9 @@ fun ChatScreen(
     }
 
     if (vm.showAccount) {
-        val realtime by vm.realtime.collectAsState()
+        val reminder by vm.reminderPreference.collectAsState()
         AccountSheet(
-            realtime = realtime,
+            realtime = reminder.requested,
             onRealtime = vm::toggleRealtime,
             session = vm.session,
             mode = vm.themeMode,

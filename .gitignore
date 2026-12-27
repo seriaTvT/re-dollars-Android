@@ -11,3 +11,9 @@
 *.keystore
 !debug.keystore
 /app/google-services.json
+
+# Local development notes
+/SPIKE.md
+/LISTEN_TOGETHER.md
+/NEXT_STAGE.md
+/dev-notes/

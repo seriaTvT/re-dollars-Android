@@ -32,7 +32,8 @@ private const val EXTRACT_JS = """
   try {
     var fh = document.querySelector('input[name=formhash]');
     return JSON.stringify({
-      uid: (typeof CHOBITS_UID !== 'undefined' && CHOBITS_UID) ? String(CHOBITS_UID) : null,
+      uid: (typeof CHOBITS_UID !== 'undefined' && CHOBITS_UID != null) ? String(CHOBITS_UID) : null,
+      guest: !!document.querySelector('a[href="/login"], form[action="/login"]'),
       formhash: fh ? fh.value : null,
       name: (typeof CHOBITS_USERNAME !== 'undefined') ? CHOBITS_USERNAME : null
     });
@@ -102,18 +103,20 @@ private fun isAllowedNavigation(uri: Uri): Boolean {
     return host in ALLOWED_NAV_HOSTS || ALLOWED_NAV_HOSTS.any { host.endsWith(".$it") }
 }
 
-private data class Parsed(val uid: Long?, val name: String?, val formhash: String?)
+internal data class ParsedSession(val uid: Long?, val name: String?, val formhash: String?)
 
-private fun parseSession(raw: String): Parsed? {
+/** A missing page script (e.g. a gateway error) is not evidence of a signed-out user. */
+internal fun parseSession(raw: String): ParsedSession? {
     val el = runCatching { AppJson.parseToJsonElement(raw) }.getOrNull() ?: return null
     val inner = (el as? JsonPrimitive)?.contentOrNull ?: return null
     if (inner == "null" || inner.isBlank()) return null
     val obj = runCatching { AppJson.parseToJsonElement(inner).jsonObject }.getOrNull() ?: return null
-    val uid = obj["uid"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-    val formhash = obj["formhash"]?.jsonPrimitive?.contentOrNull
+    val uid = (obj["uid"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    if (uid == null && (obj["guest"] as? JsonPrimitive)?.booleanOrNull != true) return null
+    val formhash = (obj["formhash"] as? JsonPrimitive)?.contentOrNull
         ?.takeIf { it.isNotBlank() && it != "null" }
-    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it != "null" }
-    return Parsed(uid, name, formhash)
+    val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it != "null" }
+    return ParsedSession(uid, name, formhash)
 }
 
 /** Unwraps the double-encoded IGNORE_JS result into the raw ignore-list entries.
@@ -148,19 +151,16 @@ fun BangumiWebView(
     startUrl: String,
     onGuest: () -> Unit,
     onError: () -> Unit,
-    onBrowserChanged: (WebView?) -> Unit,
-    onResult: (SessionInfo) -> Unit,
+    onResult: (SessionInfo, WebView) -> Unit,
     onLog: (String) -> Unit,
-    onPostResult: (String) -> Unit,
+    onPostResult: ((String) -> Unit)? = null,
     onAuthToken: (String?, String?) -> Unit = { _, _ -> },
     onIgnoreList: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // Background probes and posts must never attach a browser surface to the chat.
-    // MainActivity keys this instance by navigation attempt. After interactive login
-    // the same verified document stays alive detached for same-origin fetch().
+    // Login and posting use separate documents. Only the latter has a post bridge.
     val ctx = LocalContext.current
-    val supported = remember { WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) }
     val browser = remember {
         WebView(ctx).apply {
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -170,7 +170,7 @@ fun BangumiWebView(
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             val authorizing = startUrl.startsWith("$AUTH_ORIGIN/")
-            if (!supported) return@apply
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return@apply
             if (authorizing) {
                 WebViewCompat.addWebMessageListener(this, "AndroidAuth", setOf(AUTH_ORIGIN)) {
                     _, message, _, mainFrame, _ ->
@@ -179,7 +179,7 @@ fun BangumiWebView(
                         if (msg != null) onAuthToken(msg.token.takeIf { msg.ok }, msg.state)
                     }
                 }
-            } else {
+            } else if (onPostResult != null) {
                 WebViewCompat.addWebMessageListener(this, "AndroidPost", setOf(Config.BGM_HOST)) {
                     _, message, _, mainFrame, _ ->
                     if (mainFrame) message.data?.let(onPostResult)
@@ -244,6 +244,7 @@ fun BangumiWebView(
                     view.evaluateJavascript(EXTRACT_JS) { raw ->
                         if (done || view.url != url) return@evaluateJavascript
                         val parsed = parseSession(raw)
+                        if (parsed == null && path == "/") return@evaluateJavascript onError()
                         val uid = parsed?.uid
                         if (uid == null || uid <= 0) {
                             onGuest()
@@ -253,12 +254,26 @@ fun BangumiWebView(
                             view.loadUrl(Config.BGM_HOST)
                             return@evaluateJavascript
                         }
-                        val hash = parsed.formhash ?: return@evaluateJavascript onError()
+                        if (parsed.formhash == null) return@evaluateJavascript onError()
                         done = true
-                        view.evaluateJavascript(IGNORE_JS) { data ->
-                            parseIgnoreList(data)?.let(onIgnoreList)
+                        val info = SessionInfo(uid, parsed.name ?: uid.toString())
+                        if (onPostResult != null) {
+                            onResult(info, view)
+                        } else view.evaluateJavascript(IGNORE_JS) { data ->
+                            if (view.url == url) {
+                                parseIgnoreList(data)?.let(onIgnoreList)
+                                onResult(info, view)
+                            }
                         }
-                        onResult(SessionInfo(uid, parsed.name ?: uid.toString(), hash))
+                    }
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest,
+                    response: android.webkit.WebResourceResponse) {
+                    if (request.isForMainFrame && !done && !visible &&
+                        (response.statusCode == 429 || response.statusCode >= 500)) {
+                        done = true
+                        onError()
                     }
                 }
 
@@ -270,10 +285,10 @@ fun BangumiWebView(
         }
     }
     DisposableEffect(browser) {
-        onBrowserChanged(browser)
-        if (supported) browser.loadUrl(startUrl) else onError()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            browser.loadUrl(startUrl)
+        } else onError()
         onDispose {
-            onBrowserChanged(null)
             browser.stopLoading()
             browser.destroy()
         }

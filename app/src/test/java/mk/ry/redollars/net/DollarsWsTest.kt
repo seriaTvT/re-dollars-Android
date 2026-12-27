@@ -87,4 +87,22 @@ class DollarsWsTest {
         ws.networkChanged(true, replaced = true)
         assertEquals(4, sockets.size)
     }
+
+    @Test fun notificationsAreBoundToTheCurrentIdentifiedSocket() = runBlocking {
+        val sockets = mutableListOf<Socket>()
+        val owners = mutableListOf<Long>()
+        val ws = DollarsWs(object : WebSocket.Factory {
+            override fun newWebSocket(request: Request, listener: WebSocketListener) =
+                Socket(listener).also { sockets.add(it) }
+        }, this) { if (it is WsEvent.Notification) owners.add(it.owner) }
+        val frame = """{"type":"notification","payload":{"message_id":1,"uid":99}}"""
+        ws.connect(42)
+        val old = sockets.last()
+        old.listener.onMessage(old, frame)
+        ws.connect(43)
+        old.listener.onMessage(old, frame)
+        sockets.last().let { it.listener.onMessage(it, frame) }
+        assertEquals(listOf(42L, 43L), owners)
+        ws.close()
+    }
 }
