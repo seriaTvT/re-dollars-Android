@@ -64,6 +64,17 @@ class ReliabilityTest {
         assertFalse(attempt.matches(row(51).copy(isDeleted = true)))
     }
 
+    @Test fun releaseCallerCanAccessDeliverySerializerAndReadOldDraft() {
+        // Release inlines a direct getstatic Delivery.Companion in ChatViewModel.
+        // A generic JSON round trip alone can pass in debug with a private companion.
+        val companion = Delivery::class.java.getField("Companion")
+        assertTrue(java.lang.reflect.Modifier.isPublic(companion.type.modifiers))
+        val old = """{"uid":7,"body":"hi","afterId":25,"startedSec":1000}"""
+        val record = AppJson.decodeFromString(Delivery.serializer(), old)
+        assertEquals(Delivery(7, "hi", 25, 1000), record)
+        assertEquals(record, AppJson.decodeFromString<Delivery>(AppJson.encodeToString(record)))
+    }
+
     @Test fun persistedRetryGuardSeparatesAccountsAndReplyTargets() {
         val body = "[quote=800][/quote]hi"
         val stored = AppJson.encodeToString(Delivery(2, body, 1, 1000))

@@ -19,7 +19,8 @@ internal data class Delivery(
 
     fun samePost(owner: Long, text: String) = owner == uid && normalize(text) == normalize(body)
 
-    private fun normalize(text: String) = text.trim().replace(spaces, " ")
-
-    private companion object { val spaces = Regex("""\s+""") }
+    private fun normalize(text: String) = text.trim().replace(deliverySpaces, " ")
 }
+
+// Keep the generated serializer companion accessible to release-mode callers.
+private val deliverySpaces = Regex("""\s+""")
