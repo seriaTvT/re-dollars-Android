@@ -3,6 +3,8 @@ package mk.ry.redollars.ui.chat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.material3.TextButton
 import kotlinx.coroutines.delay
@@ -16,7 +18,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.ui.graphics.Brush
+import mk.ry.redollars.ui.theme.wallpaper
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -30,6 +32,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.draw.shadow
+import mk.ry.redollars.ui.theme.floatingSurface
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -146,7 +152,11 @@ fun ChatScreen(
     var showGallery by rememberSaveable { mutableStateOf(false) }
     var showBlockManager by rememberSaveable { mutableStateOf(false) }
 
+    // Reuse the decoded photo for the settings preview.
+    val backdrop = Modifier.wallpaper(vm.wallpaper)
     Scaffold(
+        modifier = backdrop,
+        containerColor = Color.Transparent,
         topBar = {
             ChatTopBar(
                 avatar = vm.session?.avatar,
@@ -282,6 +292,8 @@ fun ChatScreen(
             realtime = reminder.requested,
             onRealtime = vm::toggleRealtime,
             session = vm.session,
+            wallpaper = vm.wallpaper,
+            backdrop = backdrop,
             mode = vm.themeMode,
             onMode = vm::selectMode,
             dynamicColor = vm.dynamicColor,
@@ -345,13 +357,19 @@ private fun ChatTopBar(
     onAccount: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val width = LocalWindowInfo.current.containerSize.width
+    val compact = with(LocalDensity.current) { width.toDp() < 250.dp + 108.sp.toDp() }
     TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.surface),
+        modifier = Modifier.windowInsetsPadding(TopAppBarDefaults.windowInsets)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .shadow(2.dp, RoundedCornerShape(28.dp)),
+        windowInsets = WindowInsets(0),
+        expandedHeight = 56.dp,
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.floatingSurface),
         navigationIcon = {
-            IconButton(onClick = onAccount, modifier = Modifier.padding(start = 6.dp)) {
+            IconButton(onClick = onAccount, modifier = Modifier.padding(start = 2.dp)) {
                 Box(
-                    Modifier.size(40.dp).border(1.5.dp, cs.primary, CircleShape)
-                        .padding(3.dp).clip(CircleShape).background(cs.primaryContainer),
+                    Modifier.size(36.dp).clip(CircleShape).background(cs.primaryContainer),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (avatar.isNullOrBlank()) {
@@ -381,13 +399,13 @@ private fun ChatTopBar(
             }
         },
         actions = {
-            IconButton(onClick = onListen, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onListen, modifier = Modifier.size(44.dp)) {
                 MusicGlyph()
             }
-            IconButton(onClick = onSearch) {
+            if (!compact) IconButton(onClick = onSearch, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Filled.Search, contentDescription = "搜索")
             }
-            IconButton(onClick = onNotifications) {
+            IconButton(onClick = onNotifications, modifier = Modifier.size(44.dp)) {
                 BadgedBox(
                     badge = {
                         if (notificationCount > 0) {
@@ -400,10 +418,14 @@ private fun ChatTopBar(
             }
             Box {
                 var showMenu by remember { mutableStateOf(false) }
-                IconButton(onClick = { showMenu = true }) {
+                IconButton(onClick = { showMenu = true }, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "更多")
                 }
-                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenu(shape = RoundedCornerShape(20.dp), expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                    if (compact) DropdownMenuItem(
+                        text = { Text("搜索") },
+                        onClick = { showMenu = false; onSearch() },
+                    )
                     DropdownMenuItem(
                         text = { Text("按日期跳转") },
                         onClick = { showMenu = false; onCalendar() },
@@ -458,6 +480,7 @@ private fun StatusLine(connected: Boolean, onlineCount: Int, retrySeconds: Int, 
                 else -> "正在连接…"
             },
             style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -626,9 +649,7 @@ private fun MessageList(
     }
 
     val cs = MaterialTheme.colorScheme
-    val backdrop = Brush.verticalGradient(listOf(cs.primary.copy(alpha = .045f), cs.background,
-        cs.tertiary.copy(alpha = .045f)))
-    Box(modifier.fillMaxSize().background(backdrop)) {
+    Box(modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),

@@ -46,6 +46,7 @@ import mk.ry.redollars.net.UserSearchDto
 import mk.ry.redollars.net.WsUser
 import mk.ry.redollars.voice.VoiceRecorder
 import mk.ry.redollars.ui.theme.ThemeMode
+import mk.ry.redollars.ui.theme.WallpaperSettings
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -84,6 +85,8 @@ class ChatViewModel @Inject constructor(
         private set
     var chatSize by mutableStateOf(appearance.getInt("chat_size", 15).coerceIn(13, 21))
         private set
+
+    val wallpaper = WallpaperSettings(appContext, viewModelScope)
 
     fun selectMode(mode: ThemeMode) {
         themeMode = mode

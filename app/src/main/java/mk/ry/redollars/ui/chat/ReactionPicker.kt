@@ -1,6 +1,11 @@
 package mk.ry.redollars.ui.chat
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
@@ -120,63 +125,30 @@ fun SmileyPicker(
     val cs = MaterialTheme.colorScheme
 
     Column(modifier.padding(horizontal = 6.dp)) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)
+            .clip(CircleShape).background(cs.surfaceContainer)
+            .horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 4.dp, vertical = 2.dp)) {
             if (uid != null && recent.isNotEmpty()) {
-                Box(
-                    Modifier.padding(end = 4.dp).height(38.dp).clip(RoundedCornerShape(16.dp))
-                        .background(if (tabIndex == -1) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .clickable { selectTab(-1) }.padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
+                SmileyTab(tabIndex == -1, { selectTab(-1) }) {
                     Text("最近", style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = if (tabIndex == -1) cs.onPrimaryContainer else cs.onSurfaceVariant)
                 }
             }
-            groups.forEachIndexed { i, g ->
-                val selected = i == tabIndex
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .padding(end = 4.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (selected) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .clickable { selectTab(i) }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SmileyImage(
-                            model = remember(g.iconCode) { Smilies.urlFor(g.iconCode) },
-                            contentDescription = g.name,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        if (selected) {
-                            Text(
-                                text = g.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onPrimaryContainer,
-                                modifier = Modifier.padding(start = 4.dp),
-                            )
-                        }
-                    }
+            groups.forEachIndexed { i, group ->
+                SmileyTab(tabIndex == i, { selectTab(i) }) {
+                    SmileyImage(
+                        model = remember(group.iconCode) { Smilies.urlFor(group.iconCode) },
+                        contentDescription = group.name,
+                        modifier = Modifier.size(22.dp),
+                    )
                 }
             }
             if (favorites != null) {
-                val selected = tabIndex == favTabIndex
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (selected) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .clickable { selectTab(favTabIndex) }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.Star,
-                        contentDescription = "收藏贴纸",
-                        tint = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
-                    )
+                SmileyTab(tabIndex == favTabIndex, { selectTab(favTabIndex) }) {
+                    Icon(Icons.Filled.Star, contentDescription = "收藏贴纸",
+                        tint = if (tabIndex == favTabIndex) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.size(21.dp))
                 }
             }
         }
@@ -322,4 +294,13 @@ private fun FavoritesGrid(
             )
         }
     }
+}
+
+@Composable
+private fun SmileyTab(selected: Boolean, onSelect: () -> Unit, content: @Composable () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val color by animateColorAsState(if (selected) cs.primaryContainer else cs.surfaceContainer)
+    Box(Modifier.size(42.dp, 36.dp).clip(CircleShape).background(color)
+        .selectable(selected, role = Role.Tab, onClick = onSelect),
+        contentAlignment = Alignment.Center) { content() }
 }

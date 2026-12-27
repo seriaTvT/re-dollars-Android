@@ -1,6 +1,18 @@
 package mk.ry.redollars.ui.chat
 
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import mk.ry.redollars.ui.theme.WallpaperSettings
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
+import mk.ry.redollars.ui.theme.ChatWallpaper
+import mk.ry.redollars.ui.theme.wallpaper
+import mk.ry.redollars.ui.theme.incomingBubble
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -36,6 +48,8 @@ fun AccountSheet(
     session: SessionInfo?,
     realtime: Boolean,
     onRealtime: (Boolean) -> Unit,
+    wallpaper: WallpaperSettings,
+    backdrop: Modifier,
     mode: ThemeMode,
     onMode: (ThemeMode) -> Unit,
     dynamicColor: Boolean,
@@ -109,20 +123,43 @@ fun AccountSheet(
                     Switch(checked = dynamicColor, onCheckedChange = { onToggleColor() })
                 }
             }
+            WallpaperPicker(wallpaper)
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
                     .background(cs.surfaceContainer).padding(16.dp),
             ) {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                    .then(backdrop).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(shape = bubbleShape(isOwn = false, first = true, last = true), color = cs.incomingBubble) {
+                        Text("今晚一起看新番吗？", Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Surface(Modifier.align(Alignment.End), shape = bubbleShape(isOwn = true, first = true, last = true),
+                        color = cs.primaryContainer) {
+                        Text("好呀，八点见！", Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                if (wallpaper.usePhoto) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("模糊照片", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Switch(checked = wallpaper.blurred, onCheckedChange = { wallpaper.toggleBlur() })
+                    }
+                } else if (wallpaper.style != ChatWallpaper.PLAIN && wallpaper.style != ChatWallpaper.MIST) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("图案浓度", style = MaterialTheme.typography.titleSmall)
+                        Slider(value = wallpaper.intensity.toFloat(), onValueChange = { wallpaper.setPattern(it.toInt()) },
+                            valueRange = 0f..100f, steps = 19, modifier = Modifier.weight(1f).padding(horizontal = 10.dp))
+                        TextButton(onClick = { wallpaper.setPattern(50) }, enabled = wallpaper.intensity != 50) {
+                            Text(if (wallpaper.intensity == 50) "默认" else "重置")
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("聊天字号", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                     TextButton(onClick = { onSize(15) }, enabled = chatSize != 15) {
                         Text(if (chatSize == 15) "默认" else "恢复默认")
                     }
-                }
-                Surface(shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
-                    color = cs.primaryContainer) {
-                    Text("今晚一起看新番吗？", Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        style = MaterialTheme.typography.bodyMedium)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("小", fontSize = 13.sp)
@@ -167,5 +204,51 @@ private fun AlertSettings(realtime: Boolean, onRealtime: (Boolean) -> Unit) {
                 .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
         }) { Text("系统通知设置") }
         Switch(checked = realtime, onCheckedChange = onRealtime, enabled = enabled || realtime)
+    }
+}
+
+@Composable
+private fun WallpaperPicker(settings: WallpaperSettings) {
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { it?.let(settings::importPhoto) }
+    val cs = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("聊天背景", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            if (settings.photo != null) {
+                if (!settings.usePhoto) TextButton(onClick = settings::selectPhoto) { Text("使用照片") }
+                TextButton(onClick = settings::removePhoto, enabled = !settings.importing) { Text("移除") }
+            }
+            TextButton(enabled = !settings.importing, onClick = {
+                picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+            }) {
+                Text(when {
+                    settings.importing -> "处理中…"
+                    settings.photo != null -> "换照片"
+                    else -> "从相册选择"
+                })
+            }
+        }
+        if (settings.failed) Text("无法读取图片，请换一张试试", color = cs.error,
+            style = MaterialTheme.typography.bodySmall)
+        BoxWithConstraints {
+            val gap = 6.dp
+            val count = ChatWallpaper.entries.size
+            val tileWidth = ((maxWidth - gap * (count - 1)) / count).coerceIn(48.dp, 84.dp)
+            Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(gap)) {
+                ChatWallpaper.entries.forEach { style ->
+                    val active = !settings.usePhoto && settings.style == style
+                    val shape = RoundedCornerShape(16.dp)
+                    Column(Modifier.width(tileWidth).clip(shape).selectable(active, enabled = !settings.importing, role = Role.RadioButton) { settings.select(style) },
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(Modifier.size(tileWidth, 60.dp)
+                            .border(if (active) 2.dp else 1.dp, if (active) cs.primary else cs.outlineVariant, shape)
+                            .padding(4.dp).clip(RoundedCornerShape(12.dp)).wallpaper(style, miniature = true))
+                        Text(style.label, Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.labelMedium,
+                            color = if (active) cs.primary else cs.onSurfaceVariant)
+                    }
+                }
+            }
+        }
     }
 }

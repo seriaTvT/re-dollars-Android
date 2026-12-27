@@ -1,6 +1,11 @@
 package mk.ry.redollars.ui.chat
 
 import android.Manifest
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.ui.draw.shadow
+import androidx.compose.material.icons.filled.Check
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -70,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import mk.ry.redollars.ui.theme.floatingSurface
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -205,7 +211,7 @@ fun ChatComposer(
         ActivityResultContracts.GetContent(),
     ) { uri -> uri?.let(onAttachFile) }
 
-    Surface(color = cs.surface) {
+    Surface(color = if (enabled) Color.Transparent else cs.surface, contentColor = cs.onSurface) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding()
             .then(if (showSmilies) Modifier else Modifier.imePadding())) {
             if (uploading) {
@@ -270,19 +276,23 @@ fun ChatComposer(
                     RecordingBar(recordSeconds, onCancelVoice, onStopVoice)
                 } else {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Bottom,
                     ) {
                         Box {
                             var showAttach by remember { mutableStateOf(false) }
-                            IconButton(onClick = { showAttach = true }) {
+                            IconButton(
+                                onClick = { showAttach = true },
+                                modifier = Modifier.size(48.dp).shadow(2.dp, CircleShape).background(cs.floatingSurface),
+                            ) {
                                 Icon(
                                     Icons.Filled.Add,
                                     contentDescription = "附件",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = cs.primary,
                                 )
                             }
                             DropdownMenu(
+                                shape = RoundedCornerShape(20.dp),
                                 expanded = showAttach,
                                 onDismissRequest = { showAttach = false },
                             ) {
@@ -320,9 +330,10 @@ fun ChatComposer(
                                 )
                             }
                         }
+                        Spacer(Modifier.width(8.dp))
                         Row(
-                            Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).background(cs.surfaceContainerHigh),
-                            verticalAlignment = Alignment.CenterVertically,
+                            Modifier.weight(1f).shadow(2.dp, RoundedCornerShape(24.dp)).background(cs.floatingSurface),
+                            verticalAlignment = Alignment.Bottom,
                         ) {
                             BasicTextField(
                                 value = value,
@@ -332,7 +343,7 @@ fun ChatComposer(
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface),
                                 cursorBrush = SolidColor(cs.primary),
                                 modifier = Modifier.weight(1f).focusRequester(inputFocus)
-                                    .padding(start = 16.dp, top = 11.dp, bottom = 11.dp)
+                                    .padding(start = 18.dp, top = 12.dp, bottom = 12.dp)
                                     .heightIn(max = 132.dp).verticalScroll(scroll),
                                 decorationBox = { field ->
                                     Box {
@@ -367,22 +378,24 @@ fun ChatComposer(
                                 )
                             }
                         }
-                        Spacer(Modifier.width(6.dp))
-                        FilledIconButton(
-                            modifier = Modifier.size(46.dp),
-                            onClick = {
-                                val trimmed = value.text.trim()
-                                if (trimmed.isNotEmpty() || voiceDraft?.url != null) {
-                                    onSend(trimmed)
-                                }
-                            },
-                            enabled = !sending && !uploading && (voiceDraft == null || voiceDraft.url != null) &&
-                                (value.text.isNotBlank() || voiceDraft?.url != null),
+                        val hasContent = value.text.isNotBlank() || voiceDraft?.url != null
+                        val busy = sending || uploading
+                        AnimatedVisibility(
+                            visible = hasContent || busy,
+                            enter = expandHorizontally(expandFrom = Alignment.End),
+                            exit = shrinkHorizontally(shrinkTowards = Alignment.End),
                         ) {
-                            if (sending || uploading) {
-                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = if (editing) "保存" else "发送")
+                            FilledIconButton(
+                                modifier = Modifier.padding(start = 8.dp).size(48.dp),
+                                shape = CircleShape,
+                                onClick = { onSend(value.text.trim()) },
+                                enabled = hasContent && !busy && (voiceDraft == null || voiceDraft.url != null),
+                            ) {
+                                when {
+                                    busy -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    editing -> Icon(Icons.Filled.Check, contentDescription = "保存")
+                                    else -> Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送")
+                                }
                             }
                         }
                     }
@@ -391,7 +404,8 @@ fun ChatComposer(
                     SmileyPicker(
                         onPick = onInsertSmiley,
                         uid = uid,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                            .background(cs.surface).padding(bottom = 8.dp),
                         columns = GridCells.Adaptive(minSize = 44.dp),
                         // 50 dp tab strip plus the bottom inset inside the panel.
                         gridHeight = (panelHeight.coerceAtMost((screenHeight * .48f).dp) - 58.dp)
@@ -575,13 +589,14 @@ private fun EditStrip(onCancel: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 4.dp, top = 6.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(cs.surfaceContainerHigh)
+            .padding(start = 10.dp, end = 10.dp, top = 6.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(cs.floatingSurface)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.width(3.dp).fillMaxHeight().background(cs.tertiary)) {}
+        Row(Modifier.padding(start = 8.dp, top = 9.dp, bottom = 9.dp).width(3.dp)
+            .fillMaxHeight().clip(CircleShape).background(cs.tertiary)) {}
         Text(
             text = "正在编辑消息",
             style = MaterialTheme.typography.labelMedium,
@@ -606,14 +621,15 @@ private fun ReplyStrip(replyTo: MessageDto, onJump: () -> Unit, onCancel: () -> 
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 4.dp, top = 6.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(cs.surfaceContainerHigh)
+            .padding(start = 10.dp, end = 10.dp, top = 6.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(cs.floatingSurface)
             .clickable(onClickLabel = "查看原消息", onClick = onJump)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
+        Row(Modifier.padding(start = 8.dp, top = 9.dp, bottom = 9.dp).width(3.dp)
+            .fillMaxHeight().clip(CircleShape).background(cs.primary)) {}
         AsyncImage(
             model = avatarUrl(replyTo.avatar, 'l'),
             contentDescription = null,

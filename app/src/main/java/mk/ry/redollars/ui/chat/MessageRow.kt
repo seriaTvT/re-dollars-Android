@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import mk.ry.redollars.ui.theme.incomingBubble
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -111,7 +112,7 @@ fun MessageRow(
     val sticker = remember(m.message, m.replyDetails, m.isDeleted) {
         if (!m.isDeleted && m.replyDetails == null) standaloneSticker(m.message) else null
     }
-    val bubble = if (isOwn) cs.primaryContainer else cs.surfaceContainer
+    val bubble = if (isOwn) cs.primaryContainer else cs.incomingBubble
     val nameColor = remember(m.color, bubble) {
         runCatching { Color(android.graphics.Color.parseColor(m.color)) }.getOrNull()?.let { raw ->
             // Keep custom nickname hues readable against both bubble palettes.
@@ -314,7 +315,8 @@ fun MessageRow(
                                         reply,
                                         Modifier
                                             .fillMaxWidth()
-                                            .padding(bottom = 4.dp)
+                                            .padding(vertical = 4.dp)
+                                            .clip(RoundedCornerShape(12.dp))
                                             .then(
                                                 m.replyToId?.let { target ->
                                                     Modifier.clickable { onJumpTo(target) }
@@ -390,19 +392,19 @@ private fun MessageTime(timestamp: Long, modifier: Modifier = Modifier) {
     )
 }
 
-private fun bubbleShape(isOwn: Boolean, first: Boolean, last: Boolean): RoundedCornerShape {
-    val big = 18.dp
-    val small = 5.dp
+internal fun bubbleShape(isOwn: Boolean, first: Boolean, last: Boolean): RoundedCornerShape {
+    val big = 21.dp
+    val small = 7.dp
     return if (isOwn) {
         RoundedCornerShape(
             topStart = big,
-            topEnd = if (first) 12.dp else small,
+            topEnd = if (first) 9.dp else small,
             bottomEnd = if (last) big else small,
             bottomStart = big,
         )
     } else {
         RoundedCornerShape(
-            topStart = if (first) 12.dp else small,
+            topStart = if (first) 9.dp else small,
             topEnd = big,
             bottomEnd = big,
             bottomStart = if (last) big else small,

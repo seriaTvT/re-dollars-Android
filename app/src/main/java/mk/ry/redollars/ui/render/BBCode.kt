@@ -37,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import mk.ry.redollars.ui.theme.incomingBubble
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -451,10 +453,11 @@ private fun QuoteView(inner: String) {
             .padding(vertical = 4.dp)
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
-            .clip(RoundedCornerShape(6.dp))
-            .background(cs.surfaceVariant),
+            .clip(RoundedCornerShape(12.dp))
+            .background(cs.primary.copy(alpha = .08f).compositeOver(cs.incomingBubble)),
     ) {
-        Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
+        Row(Modifier.padding(start = 5.dp, top = 6.dp, bottom = 6.dp).width(3.dp)
+            .fillMaxHeight().clip(CircleShape).background(cs.primary)) {}
         Column(Modifier.padding(8.dp)) {
             InlineText(simplifyQuoteInner(inner), allowPreview = false)
         }
@@ -504,30 +507,30 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     Row(
         modifier
-            .padding(bottom = 3.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(cs.surfaceVariant)
+            .clip(RoundedCornerShape(12.dp))
+            .background(cs.primary.copy(alpha = .08f).compositeOver(cs.incomingBubble))
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
+        Row(Modifier.padding(start = 5.dp, top = 6.dp, bottom = 6.dp).width(3.dp)
+            .fillMaxHeight().clip(CircleShape).background(cs.primary)) {}
         val thumb = reply.firstImage.takeUnless { reply.firstImageMasked || reply.content.contains("[mask]", true) }
         if (!thumb.isNullOrBlank()) {
             AsyncImage(
                 model = thumb,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.padding(start = 6.dp).size(28.dp).clip(RoundedCornerShape(4.dp)),
+                modifier = Modifier.padding(start = 6.dp).size(32.dp).clip(RoundedCornerShape(8.dp)),
             )
         } else {
             AsyncImage(
                 model = avatarUrl(reply.avatar, 's'),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.padding(start = 6.dp).size(20.dp).clip(CircleShape),
+                modifier = Modifier.padding(start = 6.dp).size(24.dp).clip(CircleShape),
             )
         }
-        Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
             Text(
                 text = reply.nickname,
                 style = MaterialTheme.typography.labelMedium,
